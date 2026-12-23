@@ -771,9 +771,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.3"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574"
+checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
 dependencies = [
  "cmov",
 ]
@@ -975,7 +975,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1292,9 +1292,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "linksy"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "linksy-ipc",
  "linksy-logs",
@@ -2550,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "linksy-app"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "async-channel",
  "glib-build-tools",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "linksy-core"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.3",
@@ -2595,46 +2595,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "linksy-handover"
+version = "0.19.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "linksy-host"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "linksy-i18n"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "linksy-ipc"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
+ "libc",
  "linksy-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "linksy-logs"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "linksy-news"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "linksy-i18n",
 ]
 
 [[package]]
 name = "linksy-qt"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -2655,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "linksy-screen"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "ashpd",
  "gstreamer",
@@ -2676,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "linksy-setup"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "gio",
  "gstreamer",
@@ -2688,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "linksy-upgrade"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "hex",
  "linksy-host",
@@ -2701,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "linksyd"
-version = "0.16.0"
+version = "0.19.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2711,6 +2720,7 @@ dependencies = [
  "ksni",
  "libc",
  "linksy-core",
+ "linksy-handover",
  "linksy-host",
  "linksy-i18n",
  "linksy-ipc",
@@ -4030,9 +4040,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",
@@ -4107,9 +4117,9 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -5088,9 +5098,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

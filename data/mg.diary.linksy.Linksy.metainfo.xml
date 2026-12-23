@@ -82,6 +82,46 @@
     <keyword>nearby</keyword>
   </keywords>
   <releases>
+    <release version="0.19.1" date="2026-11-30">
+      <description>
+        <p>Texts between a computer and a phone now need Allow Everything From Away when you are not at home, and a text is limited to 10 people and 1600 characters. The Inbox can show a phone's own texts, and prompts from away say "Allow This Session" instead of offering an Always Allow that could not work.</p>
+      </description>
+    </release>
+    <release version="0.19.0" date="2026-11-26">
+      <description>
+        <p>A security pass. Pairing is answered only while you have it open, the old pairing code is refused, and Always Allow on a screen prompt no longer lets a device use your keyboard and mouse. From away, the clipboard and links need Allow Everything From Away. Oversized offers, notification pictures and phone players are limited, and a new phone starts with Wi-Fi and Bluetooth off on its deck.</p>
+      </description>
+    </release>
+    <release version="0.18.2" date="2026-11-26">
+      <description>
+        <p>Fixes the rest of the session bus connection leak: Linksy no longer opens a new connection for every Do Not Disturb check, screen lock or notification close.</p>
+      </description>
+    </release>
+    <release version="0.18.1" date="2026-11-25">
+      <description>
+        <p>Fixes a slow leak of session bus connections that could fill the session bus and stop the desktop: notifications with a button no longer wait for a click forever.</p>
+      </description>
+    </release>
+    <release version="0.18.0" date="2026-11-23">
+      <description>
+        <p>Gauges on the phone's deck: the computer's CPU, memory, swap, disk, battery, temperature, network speed and uptime as tiles, kept fresh while the deck is open. The computer reads them only while a deck that shows one is open. A phone needs its next version to draw them.</p>
+      </description>
+    </release>
+    <release version="0.17.1" date="2026-11-23">
+      <description>
+        <p>Fixes: the phone's webcam no longer stops when the phone changes its resolution while an app has the camera open. Security: opening or using a phone's deck from away needs the permission to allow everything from away.</p>
+      </description>
+    </release>
+    <release version="0.17.0" date="2026-11-23">
+      <description>
+        <p>Handover: use the keyboard and mouse of one computer on another, switched by a hotkey, with nothing to unplug. It is on a computer's page next to Second Display, in both apps, and as linksy handover. The computer that receives is set up once in Finish Setup; the one that sends asks for your password when you start it. Also, the url library is updated for a security advisory.</p>
+      </description>
+    </release>
+    <release version="0.16.1" date="2026-11-22">
+      <description>
+        <p>Fixes: the phone's webcam no longer ends at once on some setups, Finish Setup can make the camera on Ubuntu 24.04 and Linux Mint 22, and a phone's notifications no longer pile up connections until the desktop session runs out of them. Security: what a phone sends to the notifications and to the device list is cleaned and capped, Linksy's files and sockets are kept private in more places, and three dependencies are updated.</p>
+      </description>
+    </release>
     <release version="0.16.0" date="2026-11-14">
       <description>
         <p>A device's page now says how it is reached away from home: direct, or through the relay, which is the slower way. Before something of 200 MB or more goes through the relay, the apps say how much it is and ask first. In both apps.</p>

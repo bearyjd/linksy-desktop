@@ -98,6 +98,7 @@ async fn paired_with(tweak: impl Fn(&mut Config)) -> (Dev, Dev) {
     if addr.ip().is_unspecified() {
         addr.set_ip(std::net::Ipv6Addr::LOCALHOST.into());
     }
+    b.node.open_pairing();
     let got = a.node.pair(addr).await.unwrap();
     assert_eq!(got.name, "Beta");
     wait_for(&mut rb, |e| matches!(e, Event::Connected { .. }).then_some(())).await;
@@ -113,6 +114,7 @@ async fn pairing_shows_same_code_and_trusts_both_ways() {
     auto_answer(&a.node, true);
     auto_answer(&b.node, true);
 
+    b.node.open_pairing();
     a.node.pair(b.node.local_addr().unwrap()).await.unwrap();
     let code_a = wait_for(&mut ra, |e| match e {
         Event::PairingRequest { code, incoming: false, older: false, .. } => Some(code.clone()),
@@ -163,6 +165,7 @@ async fn paired_devices_share_discovery_keys_and_forgetting_rotates_them() {
 
     let c = dev("Gamma").await;
     auto_answer(&c.node, true);
+    a.node.open_pairing();
     c.node.pair(a.node.local_addr().unwrap()).await.unwrap();
     let old = stored_key(&c, &a, None).await;
     assert_eq!(old, discovery_key(&a));
@@ -180,6 +183,7 @@ async fn declined_pairing_trusts_nobody() {
     let b = dev("Beta").await;
     auto_answer(&a.node, true);
     auto_answer(&b.node, false);
+    b.node.open_pairing();
     let err = a.node.pair(b.node.local_addr().unwrap()).await.unwrap_err();
     assert!(matches!(err, Error::Declined), "{err}");
     assert!(a.node.trusted().is_empty());
@@ -206,6 +210,7 @@ fn loopback(node: &Node) -> std::net::SocketAddr {
 async fn an_address_reconnects_a_paired_device_without_pairing_again() {
     let (a, b) = paired().await;
     let mut rb = b.node.subscribe();
+    b.node.open_pairing();
     let got = a.node.connect_or_pair(loopback(&b.node)).await.unwrap();
     assert_eq!(got.name, "Beta");
     // No second pairing was asked for on the other side
@@ -228,6 +233,7 @@ async fn an_address_of_a_device_not_paired_yet_pairs_with_it() {
     auto_answer(&a.node, true);
     auto_answer(&b.node, true);
     let mut rb = b.node.subscribe();
+    b.node.open_pairing();
     let got = a.node.connect_or_pair(loopback(&b.node)).await.unwrap();
     assert_eq!(got.name, "Beta");
     wait_for(&mut rb, |e| matches!(e, Event::Connected { .. }).then_some(())).await;
@@ -435,6 +441,7 @@ async fn declined_transfer_writes_nothing() {
             }
         }
     });
+    b.node.open_pairing();
     a.node.pair(b.node.local_addr().unwrap()).await.unwrap();
 
     let f = a.dir.path().join("x.txt");
@@ -699,6 +706,36 @@ async fn deck_layouts_reach_only_a_phone_that_takes_them() {
     pc2.node.deck_actions(&old_id, Vec::new()).await.unwrap();
     let next = wait_for(&mut on_old, |e| matches!(e, Event::DeckActions { .. } | Event::DeckLayout { .. }).then(|| e.clone())).await;
     assert!(matches!(next, Event::DeckActions { .. }), "{next:?}");
+}
+
+#[tokio::test]
+async fn deck_stats_reach_only_a_phone_that_takes_them() {
+    let (phone, pc) = paired_with(|c| {
+        if c.name == "Alpha" {
+            c.features = vec!["deck_stats".into()];
+        }
+    })
+    .await;
+    let (phone_id, pc_id) = (phone.node.info().id, pc.node.info().id);
+    let (mut on_pc, mut on_phone) = (pc.node.subscribe(), phone.node.subscribe());
+    phone.node.deck_open(&pc_id, true).await.unwrap();
+    wait_for(&mut on_pc, |e| matches!(e, Event::DeckOpen { .. }).then_some(())).await;
+    let cpu = linksy_core::DeckState { id: "stat.cpu".into(), on: None, value: Some(0.25), text: Some("25%".into()) };
+    pc.node.deck_stats(&phone_id, vec![cpu.clone()]).await.unwrap();
+    let got = wait_for(&mut on_phone, |e| match e {
+        Event::DeckStats { from, stats } if from.id == pc_id => Some(stats.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got, vec![cpu.clone()]);
+
+    // An older phone, which doesn't say it draws gauges, never gets them
+    let (old, pc2) = paired().await;
+    let (old_id, pc2_id) = (old.node.info().id, pc2.node.info().id);
+    let mut on_pc2 = pc2.node.subscribe();
+    old.node.deck_open(&pc2_id, true).await.unwrap();
+    wait_for(&mut on_pc2, |e| matches!(e, Event::DeckOpen { .. }).then_some(())).await;
+    assert!(matches!(pc2.node.deck_stats(&old_id, vec![cpu]).await, Err(Error::Unsupported)));
 }
 
 #[tokio::test]
@@ -999,6 +1036,49 @@ async fn texting_asks_answers_and_sends() {
     phone.node.sms_sent(&pc_id, "c1", true, None).await.unwrap();
     wait_for(&mut on_pc, |e| matches!(e, Event::SmsSent { client_id, ok: true, .. } if client_id == "c1").then_some(())).await;
     assert!(pc.node.sms_send(&phone_id, "c2", &[], "x").await.is_err());
+    let many: Vec<String> = (0..11).map(|i| format!("+26134000000{i}")).collect();
+    assert!(pc.node.sms_send(&phone_id, "c3", &many, "x").await.is_err(), "too many people");
+    assert!(pc.node.sms_send(&phone_id, "c4", &["+261340000000".to_string()], &"x".repeat(1601)).await.is_err(), "too long");
+}
+
+/// Texts are private: from away they work only where everything is allowed there.
+#[cfg(feature = "away")]
+#[tokio::test]
+async fn texts_from_away_need_everything_allowed_there() {
+    let (phone, pc) = paired_with(|c| {
+        c.idle_after = Duration::from_millis(1500);
+        c.away = true;
+    })
+    .await;
+    let (phone_id, pc_id) = (phone.node.info().id, pc.node.info().id);
+    if pc.node.info().away.is_none_or(|w| w.addrs.is_empty()) {
+        return eprintln!("no network address: skipped");
+    }
+    let mut on_phone = phone.node.subscribe();
+    wait_for(&mut on_phone, |e| matches!(e, Event::Disconnected { .. }).then_some(())).await;
+    phone.node.connect_away(&pc_id).await.expect("away connection");
+    let mut on_pc = pc.node.subscribe();
+    phone.node.notify(&pc_id, "away", "connection ready").await.unwrap();
+    wait_for(&mut on_pc, |e| matches!(e, Event::Notification { .. }).then_some(())).await;
+    assert_eq!(pc.node.link(&phone_id), Some(linksy_core::Link::Away));
+
+    // `pc` plays the phone that holds the texts; `phone` is the computer asking.
+    phone.node.sms_list_threads(&pc_id, 10).await.unwrap();
+    phone.node.sms_send(&pc_id, "c1", &["+261340000000".to_string()], "hi").await.unwrap();
+    let denied = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            let event = on_pc.recv().await.expect("event stream closed");
+            if matches!(event, Event::SmsListThreads { .. } | Event::SmsSend { .. }) {
+                return event;
+            }
+        }
+    })
+    .await;
+    assert!(denied.is_err(), "texts delivered without away access: {denied:?}");
+
+    pc.node.set_away_all(&phone_id, true).unwrap();
+    phone.node.sms_list_threads(&pc_id, 10).await.unwrap();
+    wait_for(&mut on_pc, |e| matches!(e, Event::SmsListThreads { .. }).then_some(())).await;
 }
 
 /// Serve `root` the way a phone would, for the file-browsing tests.
@@ -1169,6 +1249,7 @@ async fn busy_connection_stays_open_past_idle_time() {
         .await;
         bn.respond(request, true);
     });
+    b.node.open_pairing();
     a.node.pair(b.node.local_addr().unwrap()).await.unwrap();
 
     let src = a.dir.path().join("wait.txt");
@@ -1252,10 +1333,18 @@ async fn always_allow_the_screen_from_one_device() {
     let (a, b) = paired().await;
     let (ida, idb) = (a.node.info().id, b.node.info().id);
     b.node.set_allow_screen(&ida, true).unwrap();
-    assert!(b.node.devices().iter().any(|d| d.device.id == ida && d.allow_screen));
+    assert!(b.node.devices().iter().any(|d| d.device.id == ida && d.allow_screen && !d.allow_control));
     let _incoming = b.node.incoming_sessions().unwrap();
     let mut rb = b.node.subscribe();
-    for kind in [SessionKind::Screen, SessionKind::Control, SessionKind::Input] {
+    a.node.request_session(&idb, SessionKind::Screen).await.unwrap();
+    assert!(!std::iter::from_fn(|| rb.try_recv().ok()).any(|e| matches!(e, Event::SessionRequest { .. })), "asked to see the screen anyway");
+    // Seeing the screen for good is not controlling it: control and the touchpad still ask
+    for kind in [SessionKind::Control, SessionKind::Input] {
+        a.node.request_session(&idb, kind).await.unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+        assert!(std::iter::from_fn(|| rb.try_recv().ok()).any(|e| matches!(e, Event::SessionRequest { kind: k, .. } if k == kind)), "{kind:?} started without asking");
+    }
+    b.node.set_allow_control(&ida, true).unwrap();
+    for kind in [SessionKind::Control, SessionKind::Input] {
         a.node.request_session(&idb, kind).await.unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
     }
     assert!(!std::iter::from_fn(|| rb.try_recv().ok()).any(|e| matches!(e, Event::SessionRequest { .. })), "asked anyway");
@@ -1402,6 +1491,7 @@ async fn link_stays_open_when_either_side_wants_it() {
     auto_answer(&a.node, true);
     auto_answer(&b.node, true);
     let mut ra = a.node.subscribe();
+    b.node.open_pairing();
     a.node.pair(b.node.local_addr().unwrap()).await.unwrap();
     // Alpha connects on demand, but Beta asked to stay connected: no idle close.
     let closed = tokio::time::timeout(Duration::from_millis(1200), async {
@@ -1483,12 +1573,12 @@ async fn invite_works_once_and_bad_tokens_ask_instead() {
     let invite = local_invite(&b.node);
     a.node.pair_with_invite(&invite.to_uri()).await.unwrap();
 
-    // The same code again (say, a photo of it): Beta falls back to asking, and says no.
-    auto_answer(&b.node, false);
+    // The same code again (say, a photo of it): pairing closed when it was scanned, so
+    // Beta isn't even asked.
     let mut rb = b.node.subscribe();
     let reused = c.node.pair_with_invite(&invite.to_uri()).await;
     assert!(reused.is_err());
-    wait_for(&mut rb, |e| matches!(e, Event::PairingRequest { device, .. } if device.name == "Gamma").then_some(())).await;
+    assert!(!std::iter::from_fn(|| rb.try_recv().ok()).any(|e| matches!(e, Event::PairingRequest { .. })), "asked about a used code");
     assert!(!b.node.trusted().iter().any(|t| t.device.name == "Gamma"));
 
     // A cancelled invite is dead too.
@@ -1560,6 +1650,29 @@ async fn input_session_carries_touchpad_and_text_to_the_receiver() {
 }
 
 #[tokio::test]
+async fn handover_session_carries_the_keyboard_and_mouse_events_to_the_receiver() {
+    let (giver, taker) = paired_with(|c| c.features.push("handover".into())).await;
+    let mut incoming = taker.node.incoming_sessions().unwrap();
+    let mut handing = giver.node.request_session(&taker.node.info().id, SessionKind::Handover).await.unwrap();
+    let mut receiving = incoming.recv().await.unwrap();
+    assert_eq!(receiving.kind, SessionKind::Handover);
+    assert!(!handing.sharing, "the side with the devices only sends events");
+    let events: Vec<u8> = (0..64u8).collect();
+    handing.send.write_all(&events).await.unwrap();
+    handing.send.finish().unwrap();
+    let mut got = Vec::new();
+    AsyncReadExt::read_to_end(&mut receiving.recv, &mut got).await.unwrap();
+    assert_eq!(got, events);
+}
+
+#[tokio::test]
+async fn a_computer_that_cannot_take_a_keyboard_and_mouse_says_so() {
+    let (giver, taker) = paired().await;
+    let err = giver.node.request_session(&taker.node.info().id, SessionKind::Handover).await.unwrap_err();
+    assert!(matches!(err, Error::Unsupported), "{err:?}");
+}
+
+#[tokio::test]
 async fn declined_screen_session_starts_nothing() {
     let a = dev("Alpha").await;
     let b = dev("Beta").await;
@@ -1581,6 +1694,7 @@ async fn declined_screen_session_starts_nothing() {
             }
         }
     });
+    b.node.open_pairing();
     a.node.pair(b.node.local_addr().unwrap()).await.unwrap();
     let mut incoming = b.node.incoming_sessions().unwrap();
     let err = a.node.request_session(&b.node.info().id, SessionKind::Screen).await.unwrap_err();
@@ -1626,6 +1740,7 @@ async fn unsupported_sessions_say_so() {
             }
         }
     });
+    b.node.open_pairing();
     a.node.pair(b.node.local_addr().unwrap()).await.unwrap();
     let _incoming = b.node.incoming_sessions();
     let err = a.node.request_session(&b.node.info().id, SessionKind::Control).await.unwrap_err();
@@ -1658,6 +1773,25 @@ async fn away_from_home_connects_and_keeps_screens_local() {
     a.node.connect_away(&idb).await.expect("away connection");
     assert_eq!(a.node.link(&idb), Some(Link::Away));
     let mut rb = b.node.subscribe();
+    // What acts here without asking (the clipboard, a link) isn't taken from away unless
+    // Beta allowed everything from away for Alpha; a notice is
+    a.node.send_clipboard(&idb, "from far away").await.unwrap();
+    a.node.open_url(&idb, "https://example.org/").await.unwrap();
+    a.node.notify(&idb, "away", "hello").await.unwrap();
+    let mut seen = Vec::new();
+    wait_for(&mut rb, |e| {
+        match e {
+            Event::Clipboard { .. } => seen.push("clipboard"),
+            Event::OpenUrl { .. } => seen.push("url"),
+            Event::Notification { .. } => return Some(()),
+            _ => {}
+        }
+        None
+    })
+    .await;
+    assert!(seen.is_empty(), "taken from away without asking: {seen:?}");
+    assert_eq!(b.node.link(&ida), Some(Link::Away));
+    b.node.set_away_all(&ida, true).unwrap();
     a.node.send_clipboard(&idb, "from far away").await.unwrap();
     let text = wait_for(&mut rb, |e| match e {
         Event::Clipboard { text, .. } => Some(text.clone()),
@@ -1665,7 +1799,7 @@ async fn away_from_home_connects_and_keeps_screens_local() {
     })
     .await;
     assert_eq!(text, "from far away");
-    assert_eq!(b.node.link(&ida), Some(Link::Away));
+    b.node.set_away_all(&ida, false).unwrap();
 
     // A phone's notification crosses the same link: nothing in the core holds it back from away
     let mut ra = a.node.subscribe();
@@ -1688,7 +1822,55 @@ async fn away_from_home_connects_and_keeps_screens_local() {
     auto_answer(&b.node, true);
     let mut rb = b.node.subscribe();
     a.node.request_session(&idb, SessionKind::Screen).await.expect("allowed from away");
-    assert!(std::iter::from_fn(|| rb.try_recv().ok()).any(|e| matches!(e, Event::SessionRequest { .. })), "not asked from away");
+    assert!(std::iter::from_fn(|| rb.try_recv().ok()).any(|e| matches!(e, Event::SessionRequest { from_away: true, .. })), "not asked from away");
+}
+
+#[cfg(feature = "away")]
+#[tokio::test]
+async fn deck_from_away_needs_everything_allowed_there() {
+    let (phone, pc) = paired_with(|c| {
+        c.idle_after = Duration::from_millis(1500);
+        c.away = true;
+    })
+    .await;
+    let (phone_id, pc_id) = (phone.node.info().id, pc.node.info().id);
+    if pc.node.info().away.is_none_or(|w| w.addrs.is_empty()) {
+        return eprintln!("no network address: skipped");
+    }
+
+    let mut on_phone = phone.node.subscribe();
+    wait_for(&mut on_phone, |e| matches!(e, Event::Disconnected { .. }).then_some(())).await;
+    phone.node.connect_away(&pc_id).await.expect("away connection");
+    assert_eq!(phone.node.link(&pc_id), Some(linksy_core::Link::Away));
+
+    let mut on_pc = pc.node.subscribe();
+    phone.node.notify(&pc_id, "away", "connection ready").await.unwrap();
+    wait_for(&mut on_pc, |e| matches!(e, Event::Notification { .. }).then_some(())).await;
+    assert_eq!(pc.node.link(&phone_id), Some(linksy_core::Link::Away));
+
+    phone.node.deck_open(&pc_id, true).await.unwrap();
+    phone.node.deck_run(&pc_id, "system.lock", None).await.unwrap();
+    let denied = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            let event = on_pc.recv().await.expect("event stream closed");
+            if matches!(event, Event::DeckOpen { .. } | Event::DeckRun { .. }) {
+                return event;
+            }
+        }
+    })
+    .await;
+    assert!(denied.is_err(), "deck message delivered without away access: {denied:?}");
+
+    pc.node.set_away_all(&phone_id, true).unwrap();
+    phone.node.deck_open(&pc_id, true).await.unwrap();
+    phone.node.deck_run(&pc_id, "system.lock", None).await.unwrap();
+    let (mut opened, mut ran) = (false, false);
+    wait_for(&mut on_pc, |e| {
+        opened |= matches!(e, Event::DeckOpen { .. });
+        ran |= matches!(e, Event::DeckRun { action, .. } if action == "system.lock");
+        (opened && ran).then_some(())
+    })
+    .await;
 }
 
 /// With a relay, the away endpoint runs only once a paired device could use it (desktop#26),
@@ -1733,6 +1915,7 @@ fn network_change_closes_links_that_stopped_answering() {
     ra.block_on(async {
         let a = dev_with("Alpha", |c| c.stay_connected = true).await;
         auto_answer(&a.node, true);
+        b.node.open_pairing();
         a.node.pair(addr).await.unwrap();
         let idb = b.node.info().id;
 
@@ -2242,6 +2425,7 @@ async fn group_credentials_go_only_to_a_device_that_joins_groups() {
         addr.set_ip(std::net::Ipv6Addr::LOCALHOST.into());
     }
     let mut on_phone = phone.node.subscribe();
+    phone.node.open_pairing();
     pc.node.pair(addr).await.unwrap();
     wait_for(&mut on_phone, |e| matches!(e, Event::Connected { .. }).then_some(())).await;
     let pc_id = pc.node.info().id;
@@ -2514,6 +2698,7 @@ mod keyboard {
         if addr.ip().is_unspecified() {
             addr.set_ip(std::net::Ipv6Addr::LOCALHOST.into());
         }
+        phone.node.open_pairing();
         pc.node.pair(addr).await.unwrap();
         wait_for(&mut rp, |e| matches!(e, Event::Connected { .. }).then_some(())).await;
         (pc, phone)
@@ -2590,7 +2775,7 @@ mod keyboard {
     async fn typing_on_a_phone_asks_even_when_the_computer_is_allowed_for_good() {
         let (pc, phone) = computer_and_phone(true).await;
         let _incoming = phone.node.incoming_sessions().unwrap();
-        phone.node.set_allow_screen(&pc.node.info().id, true).unwrap();
+        phone.node.set_allow_control(&pc.node.info().id, true).unwrap();
         let mut rp = phone.node.subscribe();
         pc.node.request_session(&phone.node.info().id, SessionKind::Input).await.expect("accepted when asked");
         assert!(asked(&mut rp), "typing on a phone must always ask");
@@ -2600,7 +2785,7 @@ mod keyboard {
     async fn a_computer_allowed_for_good_still_takes_the_touchpad_without_asking() {
         let (phone, pc) = paired().await;
         let _incoming = pc.node.incoming_sessions().unwrap();
-        pc.node.set_allow_screen(&phone.node.info().id, true).unwrap();
+        pc.node.set_allow_control(&phone.node.info().id, true).unwrap();
         let mut rc = pc.node.subscribe();
         phone.node.request_session(&pc.node.info().id, SessionKind::Input).await.unwrap();
         assert!(!asked(&mut rc), "a computer allowed for good is not asked");
@@ -2702,7 +2887,7 @@ mod keyboard {
 
     #[tokio::test]
     async fn a_frame_that_stalls_halfway_ends_the_typing_but_a_pause_does_not() {
-        // docs/protocol.md §4.27: a frame begun must be complete within 10 s.
+        // docs/protocol.md §4.29: a frame begun must be complete within 10 s.
         const KEYBOARD_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
         let (mut remote, mut kb, _pc, _phone) = typing(true).await;
         send(&mut remote, &[ControlMsg::Text { text: "a".into() }]).await;

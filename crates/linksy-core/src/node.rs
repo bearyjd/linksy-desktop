@@ -52,6 +52,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CLIPBOARD: usize = 256 * 1024;
 /// Most conversations or messages in one texting answer.
 const MAX_SMS: u32 = 100;
+/// Who one text may go to, and how long it may be, however a device asks.
+const MAX_SMS_RECIPIENTS: usize = 10;
+const MAX_SMS_NUMBER: usize = 64;
+const MAX_SMS_TEXT: usize = 1600;
 /// Largest file one device may put on another's clipboard.
 const MAX_CLIPBOARD_FILE: u64 = 10 << 20;
 /// How long a picture asked for with `request_snap` is taken without asking, and its largest size.
@@ -77,6 +81,37 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(15);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a pairing QR code stays valid.
 const INVITE_TTL: Duration = Duration::from_secs(300);
+/// The most files one offer may list: more than any real folder, fewer than a frame can hold.
+const MAX_OFFER_FILES: usize = 20_000;
+
+/// What an offer's files add up to; none when the sizes overflow (they were made to: the
+/// sum would wrap to a small number that shows in the question and passes the room check).
+fn total_size(files: &[FileEntry]) -> Option<u64> {
+    files.iter().try_fold(0u64, |sum, f| sum.checked_add(f.size))
+}
+
+/// Pairings that may wait for the user's answer at the same time.
+const PAIRINGS_AT_ONCE: usize = 2;
+
+/// One of the few places for a pairing waiting on the user; given back when dropped.
+struct PairingSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> PairingSlot<'a> {
+    fn take(counter: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if counter.fetch_add(1, SeqCst) >= PAIRINGS_AT_ONCE {
+            counter.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(Self(counter))
+    }
+}
+
+impl Drop for PairingSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 /// A direct link (docs/protocol.md §4.17) that isn't up this long after it was asked for
 /// has failed, and what waited for it goes the usual way. The first one between a realme
 /// 15 Pro and a ThinkPad took 25 s: 16 to find each other, 9 to connect.
@@ -230,7 +265,13 @@ pub enum Event {
     TransferFailed { transfer: Uuid, reason: String },
     SettingsChanged { settings: Settings },
     /// Ask the user whether `from` may start a media session (see their screen…).
-    SessionRequest { request: Uuid, from: DeviceInfo, kind: SessionKind },
+    SessionRequest {
+        request: Uuid,
+        from: DeviceInfo,
+        kind: SessionKind,
+        #[serde(default)]
+        from_away: bool,
+    },
     /// `sharing`: this device is the one sharing (its screen, camera…).
     SessionStarted { session: Uuid, peer: DeviceInfo, kind: SessionKind, sharing: bool },
     SessionEnded { session: Uuid },
@@ -346,6 +387,8 @@ pub enum Event {
     DeckRun { from: DeviceInfo, action: String, value: Option<f64> },
     DeckActions { from: DeviceInfo, actions: Vec<DeckAction> },
     DeckState { from: DeviceInfo, states: Vec<DeckState> },
+    /// What a computer's gauges say (§4.28).
+    DeckStats { from: DeviceInfo, stats: Vec<DeckState> },
     /// The layouts a computer keeps for this phone's deck (§4.20).
     DeckLayout { from: DeviceInfo, layouts: DeckLayouts },
     /// A phone saves the layouts it edited, made on `base_version` (§4.26).
@@ -458,9 +501,12 @@ pub struct DeviceView {
     /// Files from it are accepted without asking.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_accept: bool,
-    /// It sees and controls the screen without asking, except from away.
+    /// It sees the screen without asking, except from away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_screen: bool,
+    /// It controls this computer (pointer, keyboard) without asking, except from away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_control: bool,
     /// Round trip to it while connected, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
@@ -477,6 +523,11 @@ pub enum Link {
     Lan,
     /// A USB cable (a bridge on another loopback address): the best.
     Usb,
+}
+
+/// Whether a text's recipients and body are within what one text may carry.
+fn sms_fits(to: &[String], text: &str) -> bool {
+    to.len() <= MAX_SMS_RECIPIENTS && to.iter().all(|n| !n.trim().is_empty() && n.chars().count() <= MAX_SMS_NUMBER) && text.chars().count() <= MAX_SMS_TEXT
 }
 
 // TODO: change this function name. link_of is doing its best.
@@ -613,7 +664,7 @@ struct Inner {
     dialing: Mutex<HashMap<Fingerprint, Arc<tokio::sync::Mutex<()>>>>,
     /// Offers being gathered into one prompt, per device.
     gathering: Mutex<HashMap<Fingerprint, Gathering>>,
-    /// Counts the times this device stopped taking typing (§4.27): a typing session ends
+    /// Counts the times this device stopped taking typing (§4.29): a typing session ends
     /// when it differs from the count the session started under, so a quick off-and-on
     /// can't be missed.
     typing: watch::Sender<u64>,
@@ -643,6 +694,10 @@ struct Inner {
     session_sizes: Mutex<HashMap<Uuid, (u32, u32)>>,
     /// The token of the pairing QR code on screen, and when it expires.
     invite: Mutex<Option<(String, Instant)>>,
+    /// Until when a phone on the cable may pair (the user asked for the cable).
+    cable_pairing: Mutex<Option<Instant>>,
+    /// Pairings waiting for the user's yes or no: only a couple at a time.
+    pairing_pending: std::sync::atomic::AtomicUsize,
     /// Where imported photos go (a folder per device inside it); `None` refuses imports.
     import_dir: Mutex<Option<PathBuf>>,
     /// Each paired device's last reported battery.
@@ -712,6 +767,8 @@ impl Node {
                 events,
                 discovery: Mutex::new(None),
                 discovery_key: Mutex::new(discovery_key),
+                cable_pairing: Mutex::new(None),
+                pairing_pending: std::sync::atomic::AtomicUsize::new(0),
                 dialing: Mutex::new(HashMap::new()),
                 gathering: Mutex::default(),
                 typing,
@@ -809,7 +866,7 @@ impl Node {
             }
             let was_typing = crate::keyboard::takes_typing(&info);
             info.features = features.clone();
-            // Typing turned off ends the typing sessions running (§4.27).
+            // Typing turned off ends the typing sessions running (§4.29).
             if was_typing && !crate::keyboard::takes_typing(&info) {
                 self.inner.typing.send_modify(|generation| *generation += 1);
             }
@@ -865,6 +922,7 @@ impl Node {
                 away_all: t.away_all,
                 auto_accept: t.auto_accept,
                 allow_screen: t.allow_screen,
+                allow_control: t.allow_control,
                 latency_ms: peers.get(&t.device.id).map(|p| p.conn.rtt().as_millis().min(u32::MAX as u128) as u32),
                 // Only once each knows how to reach the other away.
                 away_until: (away_on && t.device.away.is_some()).then(|| t.lease_until()),
@@ -887,7 +945,7 @@ impl Node {
             .collect();
         for (id, (device, _)) in nearby.iter() {
             if !trust.contains(id) {
-                out.push(DeviceView { device: device.clone(), trusted: false, connected: false, nearby: true, battery: None, usb: false, away: false, away_relay: None, direct: false, away_all: false, away_until: None, auto_accept: false, allow_screen: false, latency_ms: None });
+                out.push(DeviceView { device: device.clone(), trusted: false, connected: false, nearby: true, battery: None, usb: false, away: false, away_relay: None, direct: false, away_all: false, away_until: None, auto_accept: false, allow_screen: false, allow_control: false, latency_ms: None });
             }
         }
         // Paired and reachable first, then devices to pair, then paired ones that are away.
@@ -996,11 +1054,33 @@ impl Node {
         if addrs.is_empty() {
             return Err(invalid("this device isn't connected to a network"));
         }
+        let token = self.open_pairing();
+        Ok(Invite { id: self.inner.id, name: self.info().name, addrs, token })
+    }
+
+    /// Open pairing for five minutes: this device is findable by strangers, and only now does
+    /// it answer a stranger who wants to pair (with the code, or the token this returns).
+    /// Otherwise any device on the network could put a "Pair with…?" prompt in front of the
+    /// user at any time. Closed again by [`Node::cancel_invite`], or when a QR code is scanned.
+    pub fn open_pairing(&self) -> String {
         let token = Uuid::new_v4().simple().to_string();
         *self.inner.invite.lock().unwrap() = Some((token.clone(), Instant::now() + INVITE_TTL));
         // Findable by strangers while the code is on screen (pairing mode)
         self.rediscover();
-        Ok(Invite { id: self.inner.id, name: self.info().name, addrs, token })
+        token
+    }
+
+    /// A phone may pair over the cable for the next two minutes: the user asked for the cable.
+    /// Nothing else changes: the computer is no more findable than before.
+    pub fn allow_cable_pairing(&self) {
+        *self.inner.cable_pairing.lock().unwrap() = Some(Instant::now() + Duration::from_secs(120));
+    }
+
+    /// Whether pairing is open (see [`Node::open_pairing`]) to a device that arrives over `link`.
+    fn pairing_open(&self, link: Link) -> bool {
+        let now = Instant::now();
+        self.inner.invite.lock().unwrap().as_ref().is_some_and(|(_, until)| now < *until)
+            || (link == Link::Usb && self.inner.cable_pairing.lock().unwrap().is_some_and(|until| now < until))
     }
 
     /// Stop accepting the current invite (the QR code was closed).
@@ -1170,6 +1250,15 @@ impl Node {
 
     pub async fn deck_state(&self, to: &Fingerprint, states: Vec<DeckState>) -> Result<()> {
         self.send_message(to, &Message::DeckState { states }).await
+    }
+
+    /// This computer's gauges (§4.28), to a connected phone that announces `deck_stats`
+    /// ([`Error::Unsupported`] otherwise: an older phone never gets them).
+    pub async fn deck_stats(&self, to: &Fingerprint, stats: Vec<DeckState>) -> Result<()> {
+        if !self.peer_has(to, "deck_stats") {
+            return Err(Error::Unsupported);
+        }
+        self.send_message(to, &Message::DeckStats { stats }).await
     }
 
     /// The phone's deck layouts (§4.20), to a connected phone that announces `deck_layout`
@@ -1432,6 +1521,9 @@ impl Node {
         if to.is_empty() || text.trim().is_empty() {
             return Err(invalid("a text needs someone to send it to and something to say"));
         }
+        if !sms_fits(to, text) {
+            return Err(invalid("too many people or too long for one text"));
+        }
         self.send_message(phone, &Message::SmsSend { client_id: client_id.into(), to: to.to_vec(), text: text.into() }).await
     }
 
@@ -1448,6 +1540,10 @@ impl Node {
 
     /// Phones: a message came in or went out.
     pub async fn sms_message(&self, to: &Fingerprint, thread: &str, message: SmsMessage) -> Result<()> {
+        // A text that came in is private: from away it goes only where everything is allowed.
+        if self.link(to) == Some(Link::Away) && !self.allowed_from_here(to) {
+            return Ok(());
+        }
         self.send_message(to, &Message::SmsMessage { thread: thread.into(), message }).await
     }
 
@@ -1690,7 +1786,7 @@ impl Node {
         let task = tokio::spawn(async move {
             let entries: Vec<FileEntry> = files.iter().map(|f| f.entry.clone()).collect();
             let entries_len = entries.len() as u32;
-            let total = entries.iter().map(|f| f.size).sum();
+            let total = entries.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
             let result = async {
                 node.emit(Event::TransferStarted { transfer: id, peer, direction: Direction::Outgoing, files: entries.clone(), total, import, apps: apps.clone() });
                 // Big ones over a direct link, when the devices can set one up
@@ -1913,7 +2009,7 @@ impl Node {
         }
         tokio::time::sleep(GATHER).await;
         let Some(g) = self.inner.gathering.lock().unwrap().remove(&from.id) else { return false };
-        let total = g.files.iter().map(|f| f.size).sum();
+        let total = g.files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
         let answer = self.expect_answer(id);
         self.emit(Event::TransferRequest { transfer: id, from: from.clone(), files: g.files, total, apps: g.apps });
         let accepted = self.await_answer(id, answer, OFFER_TIMEOUT).await;
@@ -1968,12 +2064,35 @@ impl Node {
                 // Let the reject arrive before the connection goes away.
                 let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
             }
+            Intent::Pair if !self.pairing_open(link_of(conn.remote_address())) => {
+                // Not asked for: the user didn't open "Add a device" here.
+                write_msg(&mut send, &Handshake::Reject { reason: RejectReason::NotPaired }).await?;
+                send.finish()?;
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            }
+            Intent::Pair if pairing < PAIRING_VERSION => {
+                // The old code has no commitments: a device between the two could pick the
+                // same code on both sides. Both must update.
+                write_msg(&mut send, &Handshake::Reject { reason: RejectReason::IncompatibleVersion }).await?;
+                send.finish()?;
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            }
             Intent::Pair => {
+                // At most a couple of questions to the user at once
+                let _waiting = match PairingSlot::take(&self.inner.pairing_pending) {
+                    Some(slot) => slot,
+                    None => {
+                        write_msg(&mut send, &Handshake::Reject { reason: RejectReason::Busy }).await?;
+                        send.finish()?;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                        return Ok(());
+                    }
+                };
                 // Scanned our QR code: the scanner checked our certificate, the token proves
                 // it's them. Unknown or stale tokens fall back to comparing codes.
                 let preapproved = invite.as_deref().is_some_and(|t| self.redeem_invite(t));
                 write_msg(&mut send, &self.welcome()).await?;
-                self.run_pairing(&conn, &mut send, &mut recv, &device, true, preapproved, pairing >= PAIRING_VERSION).await?;
+                self.run_pairing(&conn, &mut send, &mut recv, &device, true, preapproved, true).await?;
                 self.register(conn, device, fp, peer_stays);
             }
         }
@@ -2008,7 +2127,11 @@ impl Node {
             other => return Err(protocol(format!("unexpected {other:?}"))),
         };
         if intent == Intent::Pair {
-            self.run_pairing(&conn, &mut send, &mut recv, &device, false, scanned, pairing >= PAIRING_VERSION).await?;
+            if pairing < PAIRING_VERSION {
+                conn.close(0u32.into(), b"update to pair");
+                return Err(Error::Protocol("that device's Linksy is too old to pair safely; update it".into()));
+            }
+            self.run_pairing(&conn, &mut send, &mut recv, &device, false, scanned, true).await?;
         }
         let _ = send.finish();
         if intent == Intent::Direct {
@@ -2211,19 +2334,24 @@ impl Node {
                             a.touch();
                         }
                         let node = self.clone();
+                        // Use the connection carrying this message even if the peer reconnects.
+                        let link = link_of(conn.remote_address());
                         let from = device.clone();
                         tokio::spawn(async move {
                             match read_msg::<Message>(&mut recv).await {
                                 Ok(Message::Notify { title, body }) => node.emit(Event::Notification { from, title, body }),
+                                // What acts on this computer without asking needs everything
+                                // allowed from away, like the deck
+                                Ok(Message::Clipboard { .. } | Message::OpenUrl { .. }) if !node.deck_allowed(link, &from.id) => debug!("{} may not use the clipboard or links from away", from.name),
                                 Ok(Message::Clipboard { text }) if text.len() <= MAX_CLIPBOARD => {
                                     node.emit(Event::Clipboard { from, text })
                                 }
                                 Ok(Message::Clipboard { .. }) => debug!("oversized clipboard from {}", from.name),
                                 Ok(Message::Renamed { name }) => node.peer_renamed(from.id, name),
-                                Ok(Message::Features { features }) if features.len() <= 64 && features.iter().all(|f| f.len() <= 64) => {
-                                    node.peer_changed(from.id, |d| d.features = features)
-                                }
-                                Ok(Message::Features { .. }) => debug!("bad features from {}", from.name),
+                                Ok(Message::Features { features }) => match crate::settings::accept_features(features) {
+                                    Some(features) => node.peer_changed(from.id, |d| d.features = features),
+                                    None => debug!("bad features from {}", from.name),
+                                },
                                 Ok(Message::DiscoveryKey { key }) => node.peer_discovery_key(&from, &key),
                                 Ok(Message::Ping) => {}
                                 Ok(Message::OpenUrl { url }) if is_web_link(&url) => node.emit(Event::OpenUrl { from, url }),
@@ -2351,10 +2479,20 @@ impl Node {
                                         node.emit(Event::Picture { from, image });
                                     }
                                 }
-                                Ok(Message::SmsListThreads { limit }) => node.emit(Event::SmsListThreads { from, limit }),
+                                Ok(
+                                    Message::SmsListThreads { .. }
+                                    | Message::SmsListMessages { .. }
+                                    | Message::SmsSend { .. }
+                                    | Message::SmsThreads { .. }
+                                    | Message::SmsMessages { .. }
+                                    | Message::SmsMessage { .. }
+                                    | Message::SmsSent { .. },
+                                ) if !node.deck_allowed(link, &from.id) => debug!("{} may not use texts from away", from.name),
+                                Ok(Message::SmsListThreads { limit }) => node.emit(Event::SmsListThreads { from, limit: limit.clamp(1, MAX_SMS) }),
                                 Ok(Message::SmsListMessages { thread, before_ms, limit }) => {
-                                    node.emit(Event::SmsListMessages { from, thread, before_ms, limit })
+                                    node.emit(Event::SmsListMessages { from, thread, before_ms, limit: limit.clamp(1, MAX_SMS) })
                                 }
+                                Ok(Message::SmsSend { to, text, .. }) if to.is_empty() || !sms_fits(&to, &text) => debug!("{} asked for a text that is empty or too big", from.name),
                                 Ok(Message::SmsSend { client_id, to, text }) => node.emit(Event::SmsSend { from, client_id, to, text }),
                                 Ok(Message::SmsThreads { threads }) => node.emit(Event::SmsThreads { from, threads }),
                                 Ok(Message::SmsMessages { thread, messages, more }) => node.emit(Event::SmsMessages { from, thread, messages, more }),
@@ -2382,6 +2520,7 @@ impl Node {
                                 Ok(Message::GalleryChanged) => node.emit(Event::GalleryChanged { from }),
                                 Ok(Message::TurnOn { feature }) if feature.len() <= 64 => node.emit(Event::TurnOnRequest { from, feature }),
                                 Ok(Message::TurnOn { .. }) => debug!("bad turn_on from {}", from.name),
+                                Ok(Message::DeckOpen | Message::DeckRun { .. }) if !node.deck_allowed(link, &from.id) => debug!("{} may not use the deck from away", from.name),
                                 Ok(Message::DeckOpen) => node.emit(Event::DeckOpen { from }),
                                 Ok(Message::DeckClose) => node.emit(Event::DeckClose { from }),
                                 Ok(Message::DeckRun { action, value }) if action.len() <= MAX_KEY && value.is_none_or(f64::is_finite) => {
@@ -2389,7 +2528,8 @@ impl Node {
                                 }
                                 Ok(Message::DeckActions { actions }) if actions.len() <= MAX_DECK => node.emit(Event::DeckActions { from, actions }),
                                 Ok(Message::DeckState { states }) if states.len() <= MAX_DECK => node.emit(Event::DeckState { from, states }),
-                                Ok(Message::DeckRun { .. } | Message::DeckActions { .. } | Message::DeckState { .. }) => debug!("bad deck message from {}", from.name),
+                                Ok(Message::DeckStats { stats }) if stats.len() <= MAX_DECK => node.emit(Event::DeckStats { from, stats }),
+                                Ok(Message::DeckRun { .. } | Message::DeckActions { .. } | Message::DeckState { .. } | Message::DeckStats { .. }) => debug!("bad deck message from {}", from.name),
                                 Ok(Message::DeckLayout { layouts }) => node.emit(Event::DeckLayout { from, layouts }),
                                 Ok(Message::DeckLayoutSave { base_version, layouts }) => node.emit(Event::DeckLayoutSave { from, base_version, layouts }),
                                 Ok(Message::DeckLayoutRefused { code, reason, version }) if reason.len() <= MAX_KEY => node.emit(Event::DeckLayoutRefused { from, code, reason, version }),
@@ -2569,6 +2709,12 @@ impl Node {
             let _ = send.finish();
             return;
         }
+        // A keyboard and mouse are handed over only to a computer that says it can take them
+        if kind == SessionKind::Handover && !self.info().features.iter().any(|f| f == "handover") {
+            let _ = write_msg(&mut send, &decline("unsupported", None)).await;
+            let _ = send.finish();
+            return;
+        }
         let busy = self.live(&from.id).map(|(_, a)| a.hold());
         // A terminal: whoever runs them judges the code first.
         let mut terminal_id = None;
@@ -2599,18 +2745,19 @@ impl Node {
             }
         }
         // Otherwise asks, unless the user allowed this device the screen for good; from away
-        // it always asks, and so does typing on a phone (§4.27).
+        // it always asks, and so does typing on a phone (§4.29).
         let typing_here = kind == SessionKind::Input && crate::keyboard::is_handheld(&self.info());
+        let from_away = self.link(&from.id) == Some(Link::Away);
         if kind.may_always_allow()
             && !typing_here
-            && self.link(&from.id) != Some(Link::Away)
-            && self.inner.trust.lock().unwrap().get(&from.id).is_some_and(|t| t.allow_screen)
+            && !from_away
+            && self.inner.trust.lock().unwrap().get(&from.id).is_some_and(|t| if kind.controls() { t.allow_control } else { t.allow_screen })
         {
             ask = false;
         }
         let accepted = !ask || {
             let answer = self.expect_answer(id);
-            self.emit(Event::SessionRequest { request: id, from: from.clone(), kind });
+            self.emit(Event::SessionRequest { request: id, from: from.clone(), kind, from_away });
             self.await_answer(id, answer, OFFER_TIMEOUT).await
         };
         // Typing turned off while asking, even if turned on again: no.
@@ -2654,11 +2801,19 @@ impl Node {
         lane: Option<Busy>,
     ) {
         let apps = valid_apps(apps, &files);
-        let total: u64 = files.iter().map(|f| f.size).sum();
+        // What it says it sends has to add up; and from away, files that nobody asked for
+        // (imports, the clipboard) need everything allowed from away, like the rest of what acts here
+        let total = total_size(&files).filter(|_| files.len() <= MAX_OFFER_FILES);
+        let unasked_from_away = (import || clipboard) && !self.allowed_from_here(&from.id);
+        let Some(total) = total.filter(|_| !unasked_from_away) else {
+            debug!("declined an offer from {}: {}", from.name, if unasked_from_away { "away" } else { "its sizes don't add up" });
+            let _ = write_msg(&mut send, &TransferMsg::Decline).await;
+            let _ = send.finish();
+            return;
+        };
         let busy = self.live(&from.id).map(|(_, a)| a.hold());
         // Clipboard files: one small file, into a folder of their own, kept until the next.
         let clipboard_to = if clipboard {
-            let total: u64 = files.iter().map(|f| f.size).sum();
             if files.len() != 1 || total > MAX_CLIPBOARD_FILE {
                 let _ = write_msg(&mut send, &TransferMsg::Decline).await;
                 let _ = send.finish();
@@ -3374,7 +3529,16 @@ impl Node {
         Ok(())
     }
 
-    /// Let a paired device see and control the screen without asking, or ask again.
+    /// Let a paired device control this computer (pointer, keyboard) without asking, or ask again.
+    pub fn set_allow_control(&self, id: &Fingerprint, on: bool) -> Result<()> {
+        if !self.inner.trust.lock().unwrap().set_allow_control(id, on)? {
+            return Err(Error::NotPaired);
+        }
+        self.emit(Event::DeviceUpdated { device: self.peer_info(id).or_else(|| self.inner.trust.lock().unwrap().get(id).map(|t| t.device.clone())).ok_or(Error::NotPaired)? });
+        Ok(())
+    }
+
+    /// Let a paired device see the screen without asking, or ask again.
     pub fn set_allow_screen(&self, id: &Fingerprint, on: bool) -> Result<()> {
         if !self.inner.trust.lock().unwrap().set_allow_screen(id, on)? {
             return Err(Error::NotPaired);
@@ -3387,6 +3551,11 @@ impl Node {
     /// if its user allowed everything from away for it.
     fn allowed_from_here(&self, from: &Fingerprint) -> bool {
         self.link(from) != Some(Link::Away) || self.inner.trust.lock().unwrap().get(from).is_some_and(|t| t.away_all)
+    }
+
+    /// Check the link that carried the deck message, even if that connection has closed.
+    fn deck_allowed(&self, link: Link, from: &Fingerprint) -> bool {
+        link != Link::Away || self.inner.trust.lock().unwrap().get(from).is_some_and(|t| t.away_all)
     }
 
     /// Connect to a paired device away from home: through iroh, then Linksy's own
@@ -3565,34 +3734,65 @@ mod tests {
         Node::start(c).await.unwrap()
     }
 
+    /// A stranger's hello for `intent`, the answer it gets, over a fresh connection.
+    async fn stranger_says(node: &Node, pairing: Option<u32>) -> Handshake {
+        let stranger = Identity::generate().unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(tls::client_config(&stranger).unwrap());
+        let conn = endpoint.connect(node.local_addr().unwrap(), "linksy").unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let device = serde_json::json!({"id": Fingerprint::of(&stranger.cert), "name": "Stranger", "kind": "phone", "os": "android"});
+        let mut hello = serde_json::json!({"type": "hello", "version": 1, "device": device, "intent": "pair"});
+        if let Some(p) = pairing {
+            hello["pairing"] = p.into();
+        }
+        write_msg(&mut send, &hello).await.unwrap();
+        read_msg(&mut recv).await.unwrap()
+    }
+
+    #[test]
+    fn sizes_that_overflow_are_not_a_small_total() {
+        let file = |size| FileEntry { path: "f".into(), size };
+        assert_eq!(total_size(&[file(1), file(2)]), Some(3));
+        assert_eq!(total_size(&[file(1 << 63), file(1 << 63)]), None, "wrapped to 0 B before");
+        assert_eq!(total_size(&[file(u64::MAX), file(1)]), None);
+        assert_eq!(total_size(&[]), Some(0));
+    }
+
     #[tokio::test]
-    async fn older_devices_still_pair_with_a_code() {
+    async fn nobody_is_asked_to_pair_unless_pairing_is_open() {
         let dir = tempfile::tempdir().unwrap();
         let node = test_node(dir.path()).await;
         let mut events = node.subscribe();
-        let old = Identity::generate().unwrap();
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(tls::client_config(&old).unwrap());
-        let conn = endpoint.connect(node.local_addr().unwrap(), "linksy").unwrap().await.unwrap();
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        // Hello as 0.9.13 says it: no `pairing`
-        let device = serde_json::json!({"id": Fingerprint::of(&old.cert), "name": "Old", "kind": "phone", "os": "android"});
-        write_msg(&mut send, &serde_json::json!({"type": "hello", "version": 1, "device": device, "intent": "pair"})).await.unwrap();
-        assert!(matches!(read_msg(&mut recv).await.unwrap(), Handshake::Welcome { pairing: PAIRING_VERSION, .. }));
-        let (request, code) = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Event::PairingRequest { request, code, older: true, .. } = events.recv().await.unwrap() {
-                    break (request, code);
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(code, tls::pairing_code(&conn, None).unwrap());
-        node.respond(request, true);
-        write_msg(&mut send, &Handshake::PairDecision { accept: true }).await.unwrap();
-        assert!(matches!(read_msg(&mut recv).await.unwrap(), Handshake::PairDecision { accept: true }));
-        tokio::time::timeout(Duration::from_secs(10), async { while !matches!(events.recv().await.unwrap(), Event::Paired { .. }) {} }).await.unwrap();
+        let answer = stranger_says(&node, Some(PAIRING_VERSION)).await;
+        assert!(matches!(answer, Handshake::Reject { reason: RejectReason::NotPaired }), "{answer:?}");
+        assert!(events.try_recv().is_err(), "no prompt for a pairing nobody opened");
+        // Once the user opens it, the same hello is answered
+        node.open_pairing();
+        assert!(matches!(stranger_says(&node, Some(PAIRING_VERSION)).await, Handshake::Welcome { .. }));
+    }
+
+    #[tokio::test]
+    async fn the_old_pairing_code_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = test_node(dir.path()).await;
+        node.open_pairing();
+        // 0.9.13 says no `pairing` at all; others say 0 or 1: all compare a code that two
+        // TLS sessions could be ground into agreeing on
+        for old in [None, Some(0), Some(PAIRING_VERSION - 1)] {
+            let answer = stranger_says(&node, old).await;
+            assert!(matches!(answer, Handshake::Reject { reason: RejectReason::IncompatibleVersion }), "{old:?}: {answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_couple_of_pairings_wait_for_an_answer_at_once() {
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let (a, b) = (PairingSlot::take(&counter), PairingSlot::take(&counter));
+        assert!(a.is_some() && b.is_some());
+        assert!(PairingSlot::take(&counter).is_none());
+        drop(a);
+        assert!(PairingSlot::take(&counter).is_some(), "a finished one gives its place back");
     }
 
     #[tokio::test]

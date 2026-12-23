@@ -30,6 +30,8 @@ struct Inner {
     socket: PathBuf,
     next: std::sync::atomic::AtomicU64,
     inbox: crate::inbox::Inbox,
+    /// When each phone's texts were last listed, so opening the Inbox doesn't ask every time.
+    sms_listed: Mutex<HashMap<Fingerprint, std::time::Instant>>,
     /// Shown on the desktop (not with --no-notifications); the inbox fills either way.
     popups: bool,
 }
@@ -41,13 +43,17 @@ struct Shown {
     id: u32,
     /// Which showing of the key this is; a newer one supersedes the older's buttons.
     generation: u64,
+    /// Whether a thread is waiting for the user to act on `id`. One is enough for every
+    /// update of the same notification: each held a bus connection and a thread until the
+    /// notification went (releases#12).
+    listening: bool,
 }
 
 impl Mirror {
     pub fn load(prefs_path: PathBuf, icons: PathBuf, socket: PathBuf, popups: bool) -> Self {
         let prefs = std::fs::read(&prefs_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let inbox = crate::inbox::Inbox::new(icons.clone());
-        let inner = Inner { prefs_path, prefs: Mutex::new(prefs), shown: Mutex::default(), icons, socket, next: Default::default(), inbox, popups };
+        let inner = Inner { prefs_path, prefs: Mutex::new(prefs), shown: Mutex::default(), icons, socket, next: Default::default(), inbox, sms_listed: Mutex::default(), popups };
         Self { inner: Arc::new(inner) }
     }
 
@@ -82,11 +88,67 @@ impl Mirror {
         Ok(())
     }
 
+    /// Ask the phones that keep texts for their conversations (at most every few seconds
+    /// each, unless `force`): they join the Inbox beside those made from notifications.
+    pub async fn refresh_sms(&self, node: &Node, force: bool) {
+        use linksy_core::Event;
+
+        for v in node.devices().into_iter().filter(|v| v.connected && v.device.features.iter().any(|f| f == "sms")) {
+            let phone = v.device;
+            {
+                let mut listed = self.inner.sms_listed.lock().unwrap();
+                let recent = listed.get(&phone.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10));
+                if recent && !force {
+                    continue;
+                }
+                listed.insert(phone.id, std::time::Instant::now());
+            }
+            let id = phone.id;
+            let answer = wait_for(node, node.sms_list_threads(&id, 100), 8, |e| match e {
+                Event::SmsThreads { from, threads } if from.id == id => Some(threads),
+                _ => None,
+            })
+            .await;
+            match answer {
+                Ok(threads) => self.inner.inbox.sms_threads(&phone, &threads),
+                Err(e) => warn!("couldn't list {}'s texts: {e}", phone.name),
+            }
+        }
+    }
+
+    /// Conversation `id`'s messages: a texts conversation fetches them from the phone the
+    /// first time it's opened.
+    pub async fn thread(&self, node: &Node, id: &str) -> Result<Vec<linksy_ipc::InboxMessage>, String> {
+        use linksy_core::Event;
+
+        if let Some((phone, thread, _, false)) = self.inner.inbox.sms_source(id) {
+            let t = thread.clone();
+            let (messages, more) = wait_for(node, node.sms_list_messages(&phone, &thread, None, 50), 10, |e| match e {
+                Event::SmsMessages { from, thread: th, messages, more } if from.id == phone && th == t => Some((messages, more)),
+                _ => None,
+            })
+            .await?;
+            self.inner.inbox.sms_fill(id, &messages, more);
+        }
+        self.inner.inbox.thread(id).ok_or_else(|| "that conversation is gone".into())
+    }
+
     /// Conversation `id`'s earlier messages, asked of the phone: the whole conversation then.
     pub async fn older(&self, node: &Node, id: &str) -> Result<Vec<linksy_ipc::InboxMessage>, String> {
         use linksy_core::Event;
         use tokio::sync::broadcast::error::RecvError;
 
+        if let Some((phone, thread, _, _)) = self.inner.inbox.sms_source(id) {
+            let before = self.inner.inbox.sms_oldest(id).ok_or("that conversation is gone")?;
+            let t = thread.clone();
+            let (messages, more) = wait_for(node, node.sms_list_messages(&phone, &thread, Some(before), 50), 10, |e| match e {
+                Event::SmsMessages { from, thread: th, messages, more } if from.id == phone && th == t => Some((messages, more)),
+                _ => None,
+            })
+            .await?;
+            self.inner.inbox.sms_fill(id, &messages, more);
+            return self.inner.inbox.thread(id).ok_or_else(|| "that conversation is gone".into());
+        }
         let (phone, app, conversation, before) = self.inner.inbox.older_than(id).ok_or("no earlier messages to ask for")?;
         let mut events = node.subscribe();
         node.inbox_history(&phone, &app, &conversation, before, 50).await.map_err(|e| e.to_string())?;
@@ -106,6 +168,22 @@ impl Mirror {
 
     /// Answer conversation `id` through the phone's notification.
     pub async fn reply_in(&self, node: &Node, id: &str, text: &str) -> Result<(), String> {
+        use linksy_core::Event;
+
+        if let Some((phone, _, addresses, _)) = self.inner.inbox.sms_source(id) {
+            let client_id = linksy_core::Uuid::new_v4().to_string();
+            let c = client_id.clone();
+            let (ok, error) = wait_for(node, node.sms_send(&phone, &client_id, &addresses, text), 60, |e| match e {
+                Event::SmsSent { from, client_id, ok, error } if from.id == phone && client_id == c => Some((ok, error)),
+                _ => None,
+            })
+            .await?;
+            if !ok {
+                return Err(error.unwrap_or_else(|| "the phone couldn't send it".into()));
+            }
+            self.inner.inbox.replied(id, text);
+            return Ok(());
+        }
         let (phone, key, can_reply) = self.inner.inbox.notification(id).ok_or("answer it on the phone: its notification is gone")?;
         if !can_reply {
             return Err("this app's notification can't be answered from here".into());
@@ -121,7 +199,7 @@ impl Mirror {
 
     pub fn set_prefs(&self, prefs: NotificationPrefs) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(&prefs).map_err(std::io::Error::other)?;
-        std::fs::write(&self.inner.prefs_path, json)?;
+        linksy_core::identity::write_private(&self.inner.prefs_path, &json)?;
         *self.inner.prefs.lock().unwrap() = prefs;
         Ok(())
     }
@@ -168,11 +246,26 @@ impl Mirror {
                     if prefs.muted.iter().any(|m| m.app == notification.app) {
                         continue;
                     }
-                    let code = self.inner.inbox.posted(&from, &notification);
+                    // A phone that shares its texts gets them from there, whole; its SMS app's
+                    // notifications still pop up and carry their codes, but add nothing twice.
+                    let from_texts = crate::inbox::Inbox::is_sms_app(&notification) && from.features.iter().any(|f| f == "sms");
+                    let code = if from_texts {
+                        crate::codes::code_in(&format!("{} {}", notification.title, notification.body))
+                    } else {
+                        self.inner.inbox.posted(&from, &notification)
+                    };
                     let copied = code.as_deref().filter(|_| prefs.copy_codes).is_some_and(|c| crate::clipboard::copy_text(c).is_ok());
                     if prefs.show && self.inner.popups {
                         self.show(node.clone(), from, *notification, code, copied);
                     }
+                }
+                Ok(Event::SmsMessage { from, thread, message }) => {
+                    if !self.inner.inbox.sms_pushed(&from, &thread, &message) {
+                        self.refresh_sms(&node, true).await;
+                    }
+                }
+                Ok(Event::Connected { device }) if device.features.iter().any(|f| f == "sms") => {
+                    self.refresh_sms(&node, true).await;
                 }
                 Ok(Event::NotificationRemoved { from, key, reply_kept }) => {
                     self.inner.inbox.removed(&from.id, &key, reply_kept);
@@ -195,8 +288,8 @@ impl Mirror {
         let generation = self.inner.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let previous = {
             let mut shown = self.inner.shown.lock().unwrap();
-            let previous = shown.get(&entry).map(|s| s.id).unwrap_or(0);
-            shown.insert(entry.clone(), Shown { from: from.clone(), notification: n.clone(), id: previous, generation });
+            let (previous, listening) = shown.get(&entry).map(|s| (s.id, s.listening)).unwrap_or((0, false));
+            shown.insert(entry.clone(), Shown { from: from.clone(), notification: n.clone(), id: previous, generation, listening });
             previous
         };
         let icon = n.icon.as_deref().and_then(|b64| crate::inbox::unpack(&self.inner.icons, &n.app, b64));
@@ -220,9 +313,9 @@ impl Mirror {
                 note.action("reply", t!("Reply"));
             }
             if let Some(b) = n.actions.first().filter(|_| code.is_none() || !n.can_reply) {
-                note.action(&format!("act:{}", b.id), &b.label);
+                note.action(&format!("act:{}", b.id), &crate::notify::clean_label(&b.label));
             }
-            note.action("mute", &t!("Mute {app}", app = n.app_name));
+            note.action("mute", &t!("Mute {app}", app = crate::notify::clean_label(&n.app_name)));
             // The desktop may have dropped the one to update; then it's a new one.
             let shown = note.show().or_else(|e| if previous != 0 { note.id(0).show() } else { Err(e) });
             let handle = match shown {
@@ -234,12 +327,25 @@ impl Mirror {
             };
             let id = handle.id();
             // Superseded or removed while it was being shown: nothing more to do.
-            let current = |m: &Mirror| m.inner.shown.lock().unwrap().get(&entry).is_some_and(|s| s.generation == generation);
-            match mirror.inner.shown.lock().unwrap().get_mut(&entry) {
-                Some(s) if s.generation == generation => s.id = id,
+            let waiting = match mirror.inner.shown.lock().unwrap().get_mut(&entry) {
+                Some(s) if s.generation == generation => {
+                    let waiting = s.listening && id == previous;
+                    s.id = id;
+                    s.listening = true;
+                    waiting
+                }
                 _ => return,
+            };
+            // Shown again in place: the thread that waits on this id still does.
+            if waiting {
+                return;
             }
+            let current = |m: &Mirror| m.inner.shown.lock().unwrap().get(&entry).is_some_and(|s| s.id == id);
             let _ = handle.wait_for_response(|response: &NotificationResponse| {
+                // It ends with its first response: the next showing starts another
+                if let Some(s) = mirror.inner.shown.lock().unwrap().get_mut(&entry).filter(|s| s.id == id) {
+                    s.listening = false;
+                }
                 if !current(&mirror) {
                     return;
                 }
@@ -299,7 +405,7 @@ async fn close(id: u32) {
         return;
     }
     let closed = async {
-        let bus = zbus::Connection::session().await?;
+        let bus = crate::bus::session().await?;
         bus.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications", Some("org.freedesktop.Notifications"), "CloseNotification", &(id,))
             .await?;
         Ok::<_, zbus::Error>(())
@@ -312,11 +418,15 @@ async fn close(id: u32) {
 #[cfg(not(target_os = "linux"))]
 async fn close(_id: u32) {}
 
+const TITLE_MAX: usize = 120;
+
 /// A phone notification's title here, with where it's from ("Jenna · WhatsApp"): desktops
 /// show the body on one line, where a line about the app would read as part of the message.
 /// `device` when there's more than one phone.
 fn summary(title: &str, app: &str, device: Option<&str>, copied: bool) -> String {
-    let title = title.trim();
+    // Cut on its own first, so a long title can't push the app and device off the line
+    let title = crate::notify::cap(title.trim(), TITLE_MAX);
+    let title = title.as_str();
     let mut parts = vec![title];
     if title != app {
         parts.push(app);
@@ -327,9 +437,50 @@ fn summary(title: &str, app: &str, device: Option<&str>, copied: bool) -> String
     if copied { t!("{what} · code copied", what = summary) } else { summary }
 }
 
+/// Send a request to a device and wait for the event that answers it, up to `secs`.
+async fn wait_for<T>(
+    node: &Node,
+    send: impl std::future::Future<Output = linksy_core::Result<()>>,
+    secs: u64,
+    mut pick: impl FnMut(linksy_core::Event) -> Option<T>,
+) -> Result<T, String> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    // Listen first, so a quick answer isn't missed.
+    let mut events = node.subscribe();
+    send.await.map_err(|e| e.to_string())?;
+    let waiting = async {
+        loop {
+            match events.recv().await {
+                Ok(e) => {
+                    if let Some(t) = pick(e) {
+                        return Ok(t);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return Err("the service is stopping".to_string()),
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(secs), waiting).await.map_err(|_| "the phone didn't answer; is Linksy open on it?".to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::summary;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_choices_are_owner_only_even_over_a_looser_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let m = super::Mirror::load(path.clone(), dir.path().join("icons"), dir.path().join("sock"), false);
+        m.set_prefs(linksy_ipc::NotificationPrefs::default()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn says_where_from_in_the_title() {
@@ -337,5 +488,12 @@ mod tests {
         assert_eq!(summary("Jenna", "WhatsApp", Some("realme 15 Pro 5G"), false), "Jenna · WhatsApp · realme 15 Pro 5G");
         assert_eq!(summary("WhatsApp", "WhatsApp", None, false), "WhatsApp");
         assert_eq!(summary(" ", "Bank", None, true), "Bank · code copied");
+    }
+
+    #[test]
+    fn a_long_title_keeps_the_app_and_device() {
+        let line = summary(&"t".repeat(500), "WhatsApp", Some("Pixel"), false);
+        assert!(line.ends_with(" · WhatsApp · Pixel"), "{line:?}");
+        assert!(line.chars().count() <= 200);
     }
 }

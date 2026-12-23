@@ -66,6 +66,7 @@ release yet says so in its row. What's still ahead, in order, is in `ROADMAP.md`
 | Deck: the phone as buttons for the computer | Done (0.12.1) | Done (0.3.3) | `deck_open`, `deck_actions`, `deck_run` (§4.19) |
 | Deck layouts made on the computer | Done (0.12.1) | Done (0.3.3) | `deck_layout`, feature `deck_layout` (§4.20) |
 | Deck edited on the phone, saved to the computer; custom themes and commands | Building (0.14.0) | Editor done (0.3.5), saving and themes to do | `deck_layout_save`, `deck_layout_refused`, `deck_theme_draft`, features `deck_layout_save`, `deck_themes` (§4.26) |
+| Deck gauges: CPU, memory, disk, battery, temperature, network, uptime | Done (unreleased) | To do | `deck_stats`, tile kind `stat`, feature `deck_stats` (§4.28) |
 | Images/files on the clipboard | Done | Done | offer with `"clipboard":true` (§4.5) |
 | Automatic clipboard sync, computer → phone | Done (not on GNOME) | Done (phone asks) | `clipboard_watch` (§4.5) |
 | Phone as microphone | Done | Done | session `microphone`, raw PCM (§4.8) |
@@ -220,7 +221,14 @@ For `intent: connect`, a dialer also refuses (closes) if the peer isn't in its t
 list.
 
 Both `hello` and `welcome` carry `"pairing":2` (core 0.9.13). Older versions leave it
-out.
+out. *Desktop 0.19:* a device that says less than 2 is refused (`reject`,
+`incompatible_version` when dialed; as dialer, the pair fails with "update"): the older code
+had no commitments, so a device between the two could grind its TLS sessions until both
+showed the same six digits. A computer answers `intent: pair` only while pairing is open (its
+"Add a device" screen, or a QR code on screen, five minutes; for a device over the cable,
+two minutes after Connect by USB Cable) and has at most two pairings waiting for an answer;
+anything else gets `reject`, `not_paired` (`busy` over the limit). A phone's own listener
+can do the same (`Node::open_pairing`).
 
 **Names from other devices** (core 0.9.14, desktop#55): in `hello`, `welcome`, discovery,
 QR codes and renames, the core drops control, bidi and invisible characters, collapses
@@ -313,6 +321,11 @@ and close the other with reason `duplicate`.
   {"type":"sms_message","thread":"7","message":{…}}        // new message, either way
   {"type":"sms_sent","client_id":"<uuid>","ok":true}        // or "ok":false,"error":"…"
   ```
+
+  The `sms_*` messages are private: from away they are delivered only when the receiver has
+  Allow Everything From Away on for the sender, and a phone does not push `sms_message` to
+  such a computer. A receiver caps `limit` at 100, and drops a `sms_send` that has no recipient,
+  more than 10, a number over 64 characters, or a text over 1600 characters.
 
   Receiving any of these counts as activity on the connection. Unknown types are
   ignored, so a newer device can send messages an older one doesn't know yet.
@@ -564,10 +577,15 @@ A media session is a **bidirectional stream** whose first frame is a session req
 
 The receiving device **asks its user** ("Pixel 9 wants to see your screen", Allow /
 Always Allow / Don't Allow; auto-accept for files never applies) and answers within 120 s.
-**Always Allow** is only offered for `screen`, `control` and `input`: it marks the
-requesting device (core: `node.set_allow_screen(id, on)`, `DeviceView.allow_screen`, a
-switch **Always Allow Screen and Control** on its page), and from then on those three
-start without asking, on the same network or cable. From away they're always asked
+**Always Allow** is only offered for `screen`, `control`, `input` and `handover`. *Desktop
+0.19:* it allows what was asked for, not more: on a `screen` prompt it marks the device
+`allow_screen` (it sees the screen: `node.set_allow_screen(id, on)`,
+`DeviceView.allow_screen`); on `control`, `input` and `handover` it marks `allow_control`
+(`node.set_allow_control`, `DeviceView.allow_control`, `SessionKind::controls`). The switch
+**Always Allow Screen and Control** on a device's page sets both. Before 0.19 one flag
+covered all four, so allowing the screen for good allowed remote keyboard and mouse too; a
+flag set then still means seeing only. From then on those start without asking, on the same
+network or cable. From away they're always asked
 (and only after Allow Everything From Away, §4.13). The camera, the microphone, a second
 display and terminals are always asked. A session that started without asking is still
 announced when it starts ([desktop#49](https://github.com/LinkSy-mg/linksy-desktop/issues/49)).
@@ -856,7 +874,9 @@ deleting `/` itself.
 ### 4.10 Features: what each device can do (`DeviceInfo.features`)
 
 `DeviceInfo` has an optional `features` list (in `hello`/`welcome`), so the other side can
-hide what a device can't do. Names: `files`, `clipboard`, `open_url`, `battery`, `ring`,
+hide what a device can't do. A name is lowercase ASCII letters, digits and `_` only
+(`[a-z0-9_]`, at most 64 bytes); at most 64 names. Receivers drop any other name, and a
+`features` message past either limit is ignored. Names: `files`, `clipboard`, `open_url`, `battery`, `ring`,
 `media_remote` (controls the other's players), `media_state` (shares its own players),
 `volume` (shares its system volume and takes `volume_set`),
 `call_state`, `heartbeat`, `import`, `fs`, `input`, `screen`, `control` (can be
@@ -1186,8 +1206,10 @@ carries its packets, like the USB cable (§4.11).
   (`node.set_away_all(id, true)`, `TrustedDevice.away_all`): every media or input session
   (screen, control, display, camera, microphone, input), answered
   `{"type":"session_decline","reason":"away"}` (`Error::NotFromAway` for the requester),
-  and file browsing (`fs`, answered with an error). Always allowed: clipboard, links,
-  files sent (asked as usual), ring, battery, notifications, media controls, locate.
+  and file browsing (`fs`, answered with an error), and (0.19) what acts here without a
+  question: the clipboard, links (`open_url`) and offers that import or fill the clipboard.
+  Always allowed: files sent (asked as usual), ring, battery, notifications, media controls,
+  locate.
 - **Lock When Away** must ignore heartbeats that arrive from away (`node.link(id) ==
   Some(Link::Away)`): far away is not nearby. The computer does.
 - **Settings:** `Settings.away` (default on) turns it off entirely. *Desktop 0.11.3:* off
@@ -1668,6 +1690,8 @@ phone → computer {"type":"deck_close"}          the deck is gone: stop sending
   the computer; `deck_state` while the deck is open, when something changes. The list is
   only what's on for that phone: anything else the phone runs is refused (ignored), so a
   tile whose action left the list should show as unavailable, not disappear.
+- The computer ignores `deck_open` and `deck_run` received over away from home (§4.13)
+  unless the user allowed everything from away for that phone. This applies to every action.
 - Ids, each only where this computer can do it (a missing tool means it isn't offered):
 
   | Group | Id | Kind | State | Desktop does it with |
@@ -1688,8 +1712,9 @@ phone → computer {"type":"deck_close"}          the deck is gone: stop sending
 
   More may come; show any id with its `name` and `kind`. `group` is in English whatever
   the language (`name` is in the computer's).
-- Desktop: media, sound, power profiles, Do Not Disturb, Lock, Wi-Fi and Bluetooth are on
-  for a phone until the user turns them off; restart, turn off, airplane mode and the
+- Desktop: media, sound, power profiles, Do Not Disturb and Lock are on for a phone until
+  the user turns them off; Wi-Fi, Bluetooth (0.19: turning Wi-Fi off cuts the phone's own
+  link), restart, turn off, airplane mode and the
   user's commands are off until turned on on the computer (a tile saved for one doesn't turn
   it on, §4.26). A
   tile kept from before whose action the computer no longer offers stays in its layout;
@@ -1740,6 +1765,7 @@ computer → phone {"type":"deck_state",…}         as in §4.19
   | `volume` | 4 × 1, 2 × 1, 1 × 3 | a slider for `sound.volume` |
   | `music` | 4 × 2, 2 × 2 | the computer's player (`media_state`, §4.5): cover, title, progress, its buttons |
   | `clock` | 2 × 1, 2 × 2, 1 × 1 | the phone's own time |
+  | `stat` | 1 × 1, 2 × 1, 2 × 2 | one of the computer's gauges, `props.metric`: CPU, memory, disk, battery, temperature, network speed, uptime (§4.28) |
 
   A kind the phone doesn't know draws as a plain tile with its `label`. A tile whose
   action isn't in `deck_actions` shows as unavailable.
@@ -2193,7 +2219,79 @@ phone's icon set; none: the action's own), and be a `toggle` (it reports `on` in
   `DeckLook`); `deck_theme_draft`; keep a tile's `icon`; show `deck_actions`' `icon`, `group`
   as typed and toggle commands.
 
-### 4.27 Typing on the phone (desktop, after 0.13.1; not tried on a phone)
+### 4.27 Handover: one keyboard and mouse for two computers (desktop 0.17)
+
+Between computers only: the keyboard and mouse of one are used on another, switched by a
+hotkey on the first. A phone never takes part and never announces it.
+
+- **Feature `handover`,** announced by a computer that can make a virtual keyboard and
+  mouse (changes live, §4.10). A computer without it answers a request `unsupported`.
+- **Session kind `handover`** (§4.8). The requester is the computer whose keyboard and mouse
+  are handed over; the receiver asks its user (Allow / Always Allow, the same switch as screen
+  and control). From away only with Allow Everything From Away (§4.13), like every session.
+  A session stays open for as long as the sharing is on, with no traffic while the devices
+  are in use on the requester: it is never closed as idle.
+- **The stream** after the accept goes from the requester to the receiver only: Linux input
+  events of 8 bytes, all little-endian: `u16 type`, `u16 code`, `i32 value`. Carried: `EV_KEY`
+  (1) with value 1 or 0 (no auto-repeat; key and button codes up to 0x2ff), `EV_REL` (2) with
+  `REL_X` 0, `REL_Y` 1, `REL_HWHEEL` 6, `REL_WHEEL` 8, `REL_WHEEL_HI_RES` 11, `REL_HWHEEL_HI_RES`
+  12, and `EV_SYN` (0) `SYN_REPORT` ending each batch. Codes are key positions, so the
+  receiver's own layout applies. The receiver ignores anything else, limits a pointer or
+  wheel step, and lifts every key still down when the stream ends.
+- **The clipboard** (desktop 0.19.2, no wire change): the desktop sends its clipboard with the
+  ordinary `clipboard` message (§4.13) on each change of hands: the requester when it hands the
+  devices over, the receiver when the requester takes them back.
+- **Safeguards:** the requester only sends while its hotkey has handed the devices over,
+  and takes them back at once when the link goes. The receiver ends the session by closing
+  its end; its own keyboard and mouse keep working throughout.
+
+### 4.28 Deck gauges: the computer's CPU, memory, battery and more on the deck (desktop, unreleased)
+
+A `stat` tile (§4.20) shows one number about the computer the deck belongs to, kept fresh
+while the deck is open. The computer reads it and sends it; the phone only draws it.
+
+```json
+computer → phone {"type":"deck_stats","stats":[
+                    {"id":"stat.cpu","value":0.23,"text":"23%"},
+                    {"id":"stat.ram","value":0.61,"text":"9.8 GB / 16.0 GB"},
+                    {"id":"stat.net_down","text":"1.4 MB/s"}]}
+```
+
+- **Features.** A computer that sends gauges announces `deck_stats`; a phone that draws
+  them announces it too. The computer sends `deck_stats` only to a phone that announced it
+  (`Node::deck_stats` returns `Unsupported` otherwise), and a phone offers the `stat` tile in
+  its editor's Add only for a computer that announced it. A phone without it draws a `stat`
+  tile as a plain tile with its `label` (§4.20).
+- **The tile.** `kind` `stat`, sizes 1 × 1, 2 × 1 and 2 × 2, `props.metric` one of the
+  metrics below; a layout with a `stat` that has no known metric is refused on save (§4.26).
+- **Metrics** (`stat.<metric>` in the message):
+
+  | `metric` | `value` (0 to 1) | `text` | Read from |
+  |---|---|---|---|
+  | `cpu` | the share of processor time in use since the last message | `23%` | `/proc/stat` |
+  | `ram` | memory in use (total less available) | `9.8 GB / 16.0 GB` | `/proc/meminfo` |
+  | `swap` | swap in use; only where there is swap | `0.4 GB / 4.0 GB` | `/proc/meminfo` |
+  | `disk` | the root filesystem in use | `212.0 GB / 476.0 GB` | `statvfs("/")` |
+  | `battery` | the first battery's charge; only where there is one | `82%`, with ` ⚡` while charging | `/sys/class/power_supply` |
+  | `temp` | the processor's temperature on a scale of 0 to 100 °C | `54 °C` | hwmon (coretemp, k10temp, zenpower), else the first thermal zone |
+  | `net_down`, `net_up` | none | `1.4 MB/s`, `42 KB/s`: the speed since the last message, over every real interface (not loopback, containers or virtual machines) | `/proc/net/dev` |
+  | `uptime` | none | `3h 5m`, `2d 4h` | `/proc/uptime` |
+
+  A metric this computer can't read (no battery on a desktop, no sensor) is left out of
+  the message, and its tile should show as unavailable, like a tile whose action is gone.
+  `text` is plain digits and units, not translated; a phone may draw `value` its own way
+  (a ring, a bar) and show `text` beside it.
+- **When.** While a deck is open, every 2 seconds, and only the metrics that the *active*
+  layout's `stat` tiles of that phone ask for (either way up). A deck with no `stat` tile
+  gets nothing, and nothing is read on the computer while no open deck wants a gauge.
+  A gauge that is a difference (`cpu`, `net_down`, `net_up`) starts over when none is wanted,
+  so the first message after a deck shows one has the others but not that one yet.
+- **Away.** From away from home the message follows the same rule as every deck message
+  (§4.19): the deck has to be allowed there.
+- Core: `Node::deck_stats(to, stats)`, `Event::DeckStats`, `deck_layout::METRICS`.
+  Desktop: `linksyd/src/stats.rs`.
+
+### 4.29 Typing on the phone (desktop, after 0.13.1; not tried on a phone)
 
 A computer types into the phone's focused field. It uses the existing `input` session
 (§4.11) in the other direction: the computer is the requester and sends the frames, the
@@ -2861,3 +2959,27 @@ robust against any encoder (GPU ones may slice too):
   the user's commands may have their own `group`, an `icon` and be toggles. Features
   `deck_layout_save` (computers) and `deck_themes` (phones). The computer's own layout editor
   is gone. Phone to-do: §4.26.
+- **2026-11-23** — **Handover** (§4.27), desktop 0.17: a computer hands its keyboard and mouse
+  to another with a hotkey. New session kind `handover` and feature `handover`; the stream is
+  raw 8-byte input events. Computers only: a phone never asks for it, never announces it,
+  and has nothing to do. If the phone's code matches on `SessionKind` exhaustively, add the
+  variant and decline it.
+- **2026-11-23** — **Deck gauges** (§4.28), desktop, unreleased: a `stat` tile kind (`props.metric`:
+  `cpu`, `ram`, `swap`, `disk`, `battery`, `temp`, `net_down`, `net_up`, `uptime`) and a
+  computer → phone `deck_stats` message, every 2 s while a deck that shows one is open. Feature
+  `deck_stats`, announced by both sides. Phone to-do: announce `deck_stats`, offer the tile in
+  Add for a computer that announces it, draw it from `deck_stats` (`value` 0 to 1, `text`), and
+  show a tile whose metric is missing from the message as unavailable.
+
+- **2026-11-26** — Desktop 0.19 (security pass, no wire change): pairing is answered only
+  while open and refused below `pairing: 2` (§4.4); Always Allow is per kind: `allow_screen`
+  sees, `allow_control` controls (§4.8); from away, the clipboard, `open_url` and offers that
+  import or fill the clipboard need Allow Everything From Away (§4.13); an offer whose sizes
+  overflow, or that lists over 20 000 files, is declined; at most 8 players of a phone are
+  shown; new phones get Wi-Fi and Bluetooth off on the deck. Phone to-do: a phone that
+  dials a computer must announce `pairing: 2` (it does since core 0.9.13); one that relied on
+  the clipboard or links from away must be told to allow everything from away.
+- **2026-11-30** — Desktop, unreleased: the `sms_*` messages need Allow Everything From Away
+  from away, in both directions; `sms_send` is limited to 10 recipients and 1600 characters, and
+  `limit` is clamped at 100 on receipt. Phone to-do: ask for the same away permission before
+  pushing `sms_message`, and ask the user before sending a text that a computer asked for.

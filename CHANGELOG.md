@@ -24,9 +24,160 @@ Linksy for Linux. Each version's section becomes its release notes.
   with a time limit, waits 2 s after the text to see the phone kept the session, exits
   non-zero (with the hint to turn Linksy Keyboard on) if the phone ended the session within
   2 s of it starting, even when the text had been written, or if the service did not finish
-  passing it on, and its stdin is limited to 100 KiB. Very large pastes are not paced (see protocol §4.27).
+  passing it on, and its stdin is limited to 100 KiB. Very large pastes are not paced (see protocol §4.29).
   The new strings were translated by an AI and want a native review.
   Not tried on a phone. The Qt app doesn't offer it yet.
+
+### Added
+- **The clipboard follows Handover.** When the hotkey hands your keyboard and mouse to the
+  other computer, what you copied here is put on its clipboard, and when you take them back,
+  what you copied there comes back. The text, one small file or an image; several or big
+  files are not sent unasked.
+
+### Fixed
+- **Controlling a phone in landscape.** In the Qt app the pointer was mapped onto the screen's
+  old shape after the phone turned, so clicks landed in the wrong place. The picture's size is
+  now followed while it plays (linksy-releases#14).
+
+## 0.19.1
+
+### Security
+- **Texts stay off the relay unless you allow everything from away.** The text-message
+  requests and answers between a computer and a phone (`sms_*`) now follow the same rule as
+  the deck: from away they work only with Allow Everything From Away. A text to send is limited
+  to 10 people and 1600 characters, and a list is capped at 100 on the phone's side too.
+
+### Added
+- **A phone's own texts in the Inbox.** A phone that offers its texts (the Linksy for Android
+  "sms" build) shows its SMS conversations in the Inbox beside the ones made from
+  notifications: the whole history, paged back with "Load earlier", new texts as they arrive,
+  and replies sent as texts through the phone. Its SMS app's notifications still pop up and
+  still copy one-time codes, but no longer add a second conversation. Phones that don't offer
+  texts (every Android build until now) behave exactly as before.
+
+### Fixed
+- **"Always Allow" is no longer offered for a computer or phone connecting from away.** From
+  away every screen or control request is asked each time, so the button did nothing and the
+  prompt came back; it now says "Allow This Session" instead.
+- **The Inbox fills the page.** On a tall window the Inbox stopped at a fixed height with
+  empty space under it; it now takes the room under the tabs, like History.
+
+## 0.19.0
+
+A security pass. Several things that used to happen silently now need a yes, so some of them
+behave differently; the notes say which.
+
+### Security
+- **Pairing is answered only when you opened it.** Any device on the network could put a
+  "Pair with …?" notification in front of you at any time. Now Linksy answers a stranger
+  only while "Add a device" or a QR code is open (five minutes), or for two minutes after you
+  asked for the cable, and no more than two pairings wait for an answer at once. If you pair
+  by typing an address, open "Add a device" on the other device first.
+- **The old pairing code is refused.** Devices that announce a pairing version below 2
+  compared a six-digit code with no commitments, which a device between the two could be made
+  to agree with. Update the other device (Android 0.3.x already does it right).
+- **"Always Allow" allows what it says.** Choosing it on a screen prompt also let that device
+  use your keyboard and mouse without asking. Seeing the screen and controlling the computer
+  (control, touchpad, Handover) are now allowed separately, and the switch on a device's page
+  sets both. A device you had allowed for the screen before still sees it, and is asked about
+  control again.
+- **From away, the clipboard and links need "Allow Everything From Away".** A phone that
+  could reach you over the internet could write your clipboard and open web pages in your
+  browser without asking; so could its photo imports and clipboard files. Files you accept,
+  ring, notifications and media controls still work from away as before.
+- **Transfers and phones can't use up the computer.** An offer whose sizes add up past what
+  a number can hold no longer passes as small (and skips the free-space check), an offer of
+  more than 20 000 files is declined, a phone's notification icons and pictures are limited in
+  size and number, and a phone's media players are limited to eight (each one is a connection
+  to the session bus).
+- **A new phone starts with Wi-Fi and Bluetooth off on its deck:** turning off the Wi-Fi the
+  phone is using cuts its own link. Allow them on the phone's page if you want them.
+- **The Files bookmark** for a phone's storage is written readable by you only.
+
+## 0.18.2
+
+### Fixed
+- **The rest of the session bus connection leak.** One-off calls (reading Do Not Disturb,
+  which a phone that follows it makes every 2 seconds, locking the screen, closing a
+  notification, airplane mode) each opened their own session bus connection, and a few were
+  never given back, so the bus could still run out in a Flatpak after hours. They now share
+  one connection. If your count still climbs, please say so in linksy-releases#12.
+
+## 0.18.1
+
+### Fixed
+- **A slow leak of session bus connections,** which could fill the session bus until the
+  desktop stopped working. Every notification with a button (a received file, imported photos,
+  the deck's Allow, the update notice, a clipboard Copy) waited for a click for as long as
+  Linksy ran, holding a connection, on desktops that never say an expired notification closed
+  (GNOME does this). Linksy now stops listening after 30 minutes. If your count still climbs,
+  please say so in linksy-releases#12.
+
+## 0.18.0
+
+### Added
+- **Gauges on the phone's deck:** a tile for the computer's CPU, memory, swap, disk, battery,
+  temperature, network speed (down and up) and uptime, kept fresh while the deck is open.
+  The computer reads them only while a deck that shows one is open. A phone needs its next
+  version to draw them; until then the tile is a plain one.
+
+## 0.17.1
+
+### Fixed
+- **The phone's webcam keeps running when the phone changes its resolution,** for instance
+  from 720p to 1080p, while an app already has the camera open. Before, the camera stopped
+  with "not-negotiated" (thanks, @bearyjd).
+
+### Security
+- **Opening or using a phone's deck from away requires permission.** Linksy now ignores
+  deck open and run messages received over Away unless the user allowed everything from
+  away for that phone.
+
+## 0.17.0
+
+### Added
+- **Handover: one keyboard and mouse for two computers.** Plug them into one computer, press
+  both Ctrl keys, and keep working on the other; press them again to come back. Nothing is
+  unplugged. The other computer gets a virtual keyboard and mouse, so its own layout applies.
+  Start it from the other computer's page (the Handover card, in both apps) or with
+  `linksy handover <computer>`; the other computer is asked first, and Always Allow works as
+  for screens. It is off until you turn it on: the computer that receives needs a one-time
+  step in Finish Setup ("Keyboard and Mouse From Another Computer", with a button of its own;
+  it is not part of Set Up Everything and nothing is installed for you), and the one that
+  sends asks for your password when you start it. Never from away from home unless you
+  allowed everything there. Linux computers only.
+
+### Security
+- **The `url` library is updated for a new advisory** (a crash on certain nested `blob:`
+  addresses, which Linksy itself never opens).
+
+## 0.16.1
+
+### Fixed
+- **The phone's webcam no longer ends a second after it starts** on setups where the camera
+  device refuses a stream that carries colour information ("not-negotiated"). The phone's
+  stream is now sent without it (thanks, @zedocrob).
+- **Finish Setup can make the camera on Ubuntu 24.04 and Linux Mint 22,** whose older
+  v4l2loopback cannot add a device ("couldn't add the Linksy Camera"). The driver is loaded
+  with the camera instead, and again at every start (thanks, @philippegm).
+- **The session no longer runs out of D-Bus connections.** Each update of a phone
+  notification that was already showing (a chat, a download) kept a thread and a connection
+  open until it was closed, which could fill the session bus after a couple of hours and
+  take the desktop down with it (thanks, @tvs-dr).
+
+### Security
+- **A phone's text is cleaned before a notification shows it:** hidden and control
+  characters are dropped, it is cut to a sensible length, and on desktops that draw markup
+  in notifications, tags in it are shown as text (thanks, @bearyjd).
+- **Without a runtime folder, Linksy's sockets go in a private folder** that is checked
+  before it is used, so another user of the computer cannot plant one (thanks, @bearyjd).
+- **Discovery keeps at most 256 records,** so a device on the network cannot make Linksy use
+  more and more memory by announcing many (thanks, @bearyjd).
+- **A device's system name and feature list are cleaned and capped** (thanks, @bearyjd).
+- **Every saved file is private,** also when the data folder is chosen with `--data-dir`
+  (thanks, @bearyjd).
+- **Three dependencies are updated for security advisories,** and a weekly check keeps
+  watching for new ones (thanks, @bearyjd).
 
 ## 0.16.0
 

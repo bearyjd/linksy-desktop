@@ -133,6 +133,9 @@ pub enum SessionKind {
     /// A shell on the receiver (a computer), shown on the requester (a phone): raw
     /// terminal output one way, `term_*` control messages the other (docs/protocol.md §4.15).
     Terminal,
+    /// The requester (a computer) hands its keyboard and mouse over to the receiver (another
+    /// computer): input events one way, nothing back (docs/protocol.md §4.27).
+    Handover,
 }
 
 impl SessionKind {
@@ -153,10 +156,16 @@ impl SessionKind {
     }
 
     /// Whether a paired device may be allowed it for good, so it starts without asking:
-    /// seeing or controlling the screen, or using the mouse and keyboard. Never the
-    /// camera, the microphone or a terminal.
+    /// seeing or controlling the screen, or using the mouse and keyboard (a phone's touchpad,
+    /// another computer's handed over). Never the camera, the microphone or a terminal.
     pub fn may_always_allow(self) -> bool {
-        matches!(self, Self::Screen | Self::Control | Self::Input)
+        matches!(self, Self::Screen | Self::Control | Self::Input | Self::Handover)
+    }
+
+    /// Whether it puts the other device's pointer or keyboard to work here. Allowed for good
+    /// apart from seeing the screen: one "Always Allow" never grants both.
+    pub fn controls(self) -> bool {
+        matches!(self, Self::Control | Self::Input | Self::Handover)
     }
 }
 
@@ -504,6 +513,9 @@ pub enum Message {
     },
     DeckActions { actions: Vec<DeckAction> },
     DeckState { states: Vec<DeckState> },
+    /// What this computer's gauges say now (§4.28), computer → phone, only to a phone with
+    /// `deck_stats`: `id` is `stat.<metric>`.
+    DeckStats { stats: Vec<DeckState> },
     /// The deck's layouts (§4.20), computer → phone, only to a phone with `deck_layout`.
     DeckLayout { layouts: DeckLayouts },
     /// The layouts a phone edited (§4.26), phone → computer, only to a computer with
@@ -1197,6 +1209,8 @@ mod tests {
         let json = serde_json::to_string(&Message::DeckActions { actions: vec![restart.clone()] }).unwrap();
         assert!(json.contains(r#""confirm":"Restart Office PC?""#), "{json}");
         let state = DeckState { id: "sound.output".into(), on: None, value: None, text: Some("Speakers".into()) };
+        let stats = Message::DeckStats { stats: vec![DeckState { id: "stat.cpu".into(), on: None, value: Some(0.25), text: Some("25%".into()) }] };
+        assert_eq!(serde_json::to_string(&stats).unwrap(), r#"{"type":"deck_stats","stats":[{"id":"stat.cpu","value":0.25,"text":"25%"}]}"#);
         assert_eq!(serde_json::to_string(&state).unwrap(), r#"{"id":"sound.output","text":"Speakers"}"#);
         // What a phone built before these fields does: they're ignored
         #[derive(Deserialize)]

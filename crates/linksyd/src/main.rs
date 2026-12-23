@@ -2,6 +2,8 @@
 //! and shows native notifications. Front ends (the app, the `linksy` CLI) talk to it over
 //! a Unix socket and can come and go.
 
+#[cfg(target_os = "linux")]
+mod bus;
 mod clipboard;
 mod codes;
 #[cfg(target_os = "linux")]
@@ -31,6 +33,7 @@ mod pictures;
 mod rest;
 mod update;
 mod sessions;
+mod stats;
 mod supervise;
 #[cfg(target_os = "linux")]
 mod terminal;
@@ -69,7 +72,7 @@ pub static QUIT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const FEATURES: &[&str] = &[
     "files", "clipboard", "open_url", "ring", "battery", "media_state", "media_remote", "call_state", "heartbeat",
     "import", "fs", "input", "screen", "control", "display", "camera", "watch", "notifications", "sms",
-    "clipboard_file", "microphone", "picture", "deck", "deck_layout_save", "preflight",
+    "clipboard_file", "microphone", "picture", "deck", "deck_layout_save", "deck_stats", "preflight",
 ];
 
 /// Fixed default port so a peer's last known address stays valid across restarts.
@@ -200,6 +203,14 @@ async fn run() -> ExitCode {
         }
     };
 
+    // Before the lock file and the socket: when they go in the private fallback folder (no
+    // XDG_RUNTIME_DIR) it must be ours and 0700, never one somebody else made in /tmp. A
+    // socket elsewhere (`--socket`) leaves the fallback folder alone.
+    let icons = linksy_ipc::runtime_dir().unwrap_or_else(linksy_ipc::fallback_dir).join("linksy-icons");
+    if let Err(e) = linksy_ipc::prepare_socket_dir(&args.socket).and_then(|()| linksy_ipc::prepare_socket_dir(&icons)) {
+        eprintln!("linksyd: {e}");
+        return ExitCode::FAILURE;
+    }
     // One service per user. The lock decides, held until this ends: two started together both
     // find no socket yet. A socket that answers is an older linksyd, which took no lock.
     let _single = match single::take(&args.socket) {
@@ -262,10 +273,11 @@ async fn run() -> ExitCode {
     let sessions = sessions::Sessions::new(data_dir.clone(), socket.clone());
     tokio::spawn(sessions.clone().run(node.clone()));
     tokio::spawn(sessions.clone().watch_cameras(node.clone()));
+    #[cfg(target_os = "linux")]
+    tokio::spawn(sessions::handover::announce(node.clone()));
     tokio::spawn(pictures::run(node.clone(), data_dir.clone()));
     let updates = update::UPDATES.get_or_init(|| update::Updates::load(data_dir.join("update.json"), args.notifications)).clone();
     tokio::spawn(updates.run());
-    let icons = linksy_ipc::runtime_dir().unwrap_or_else(std::env::temp_dir).join("linksy-icons");
     #[cfg(target_os = "linux")]
     tokio::spawn(media::run(node.clone(), icons.join("art")));
     #[cfg(target_os = "linux")]

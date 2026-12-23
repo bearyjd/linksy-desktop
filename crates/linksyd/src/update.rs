@@ -167,7 +167,8 @@ impl Updates {
         for n in notices {
             #[cfg(target_os = "linux")]
             if self.notifications {
-                crate::notify::show(plain(&n.title, 120), plain(&n.body, 600));
+                // show() cleans and caps it like any peer text
+                crate::notify::show(n.title, n.body);
             }
         }
     }
@@ -184,7 +185,7 @@ impl Updates {
                 }
                 let Ok(handle) = n.show() else { return };
                 if let Some(url) = notes {
-                    handle.wait_for_action(|action| {
+                    crate::notify::wait_for_action(handle, |action| {
                         if matches!(action, "default" | "notes") {
                             let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
                         }
@@ -197,7 +198,7 @@ impl Updates {
     }
 
     fn save(&self, s: &State) {
-        if let Err(e) = serde_json::to_vec_pretty(s).map_err(std::io::Error::other).and_then(|b| std::fs::write(&self.path, b)) {
+        if let Err(e) = serde_json::to_vec_pretty(s).map_err(std::io::Error::other).and_then(|b| linksy_core::identity::write_private(&self.path, &b)) {
             warn!("could not save {}: {e}", self.path.display());
         }
     }
@@ -233,14 +234,22 @@ fn newer(a: &str, b: &str) -> bool {
     parts(a) > parts(b)
 }
 
-/// Notice text as plain text, cut to `max` characters.
-fn plain(s: &str, max: usize) -> String {
-    s.chars().filter(|c| !c.is_control() || *c == '\n').take(max).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_state_is_owner_only_even_over_a_looser_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // `check: false` keeps set_prefs from spawning a background check.
+        Updates::load(path.clone(), false).set_prefs(UpdatePrefs { check: false });
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn versions_compare_by_number() {

@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 pub async fn serve(node: Node, history: History, sessions: Sessions, mirror: Mirror, away: Away, photos: Photos, socket: PathBuf) -> std::io::Result<()> {
+    linksy_ipc::prepare_socket_dir(&socket)?;
     let listener = UnixListener::bind(&socket)?;
     #[cfg(unix)]
     {
@@ -288,8 +289,12 @@ pub(crate) async fn handle(node: &Node, history: &History, sessions: &Sessions, 
             mirror.reply(node, &id, &key, &text).await?;
             Ok(Value::Null)
         }
-        Request::Inbox => serde_json::to_value(mirror.inbox().list()).map_err(|e| e.to_string()),
-        Request::InboxThread { conversation } => serde_json::to_value(mirror.inbox().thread(&conversation).ok_or("that conversation is gone")?).map_err(|e| e.to_string()),
+        Request::Inbox => {
+            // Phones that keep texts add theirs to the notifications' conversations.
+            mirror.refresh_sms(node, false).await;
+            serde_json::to_value(mirror.inbox().list()).map_err(|e| e.to_string())
+        }
+        Request::InboxThread { conversation } => serde_json::to_value(mirror.thread(node, &conversation).await?).map_err(|e| e.to_string()),
         Request::InboxRead { conversation } => {
             mirror.read(&conversation).await;
             Ok(Value::Null)
@@ -441,6 +446,11 @@ pub(crate) async fn handle(node: &Node, history: &History, sessions: &Sessions, 
             node.set_allow_screen(&id, on).map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
+        Request::SetAllowControl { device, on } => {
+            let id = resolve(node, &device)?;
+            node.set_allow_control(&id, on).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
         Request::DeckPrefs { phone } => json(serde_json::to_value(deck().await?.prefs(&paired(node, &phone)?))),
         Request::SetDeckAction { phone, action, on } => {
             deck().await?.set_action(&paired(node, &phone)?, &action, on)?;
@@ -560,6 +570,15 @@ pub(crate) async fn handle(node: &Node, history: &History, sessions: &Sessions, 
                 let session_id = session.id;
                 let socket = sessions.view_driven(session, dev, node.clone()).map_err(|e| e.to_string())?;
                 sessions.play_sound_with(node, id, session_id);
+                return json(serde_json::to_value(SessionInfo { session: session_id, socket: Some(socket) }));
+            }
+            // This computer's keyboard and mouse go to the other: the caller starts the
+            // program that reads them and connects it to the socket given back
+            #[cfg(target_os = "linux")]
+            if kind == linksy_core::SessionKind::Handover {
+                let session = node.request_session(&id, kind).await.map_err(|e| e.to_string())?;
+                let session_id = session.id;
+                let socket = sessions.handover_send(session, node.clone()).map_err(|e| e.to_string())?;
                 return json(serde_json::to_value(SessionInfo { session: session_id, socket: Some(socket) }));
             }
             let phone_id = id;

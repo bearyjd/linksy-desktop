@@ -87,6 +87,33 @@ impl Window {
         });
     }
 
+    /// Hand this computer's keyboard and mouse over to `id`: it is asked, then the program
+    /// that reads them starts (with the password prompt when it needs permission). The
+    /// hotkey switches them; the banner's Stop ends it.
+    pub(super) fn hand_over(self: &Rc<Self>, id: Fingerprint) {
+        let Some(c) = self.client() else { return };
+        let name = self.device(&id).map(|d| d.device.name).unwrap_or_default();
+        self.toast(&t!("Asking {name} to take your keyboard and mouse…", name));
+        let call = self.bridge.call(&c, move |c| async move { c.start_session(id.to_string(), SessionKind::Handover).await });
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let info = match call.await {
+                Ok(info) => info,
+                Err(e) if e.contains("can't do this yet") => return w.toast(&t!("{name} can't take a keyboard and mouse yet", name)),
+                Err(e) if e.contains("declined") => return w.toast(&t!("{name} didn't allow it", name)),
+                Err(e) => return w.toast_error(&e, Some(id)),
+            };
+            let Some(socket) = info.socket else { return };
+            match super::setup::start_handover(socket, w.window.upcast_ref()).await {
+                Ok(()) => w.toast(&t!("Press both Ctrl keys to switch to {name}, and again to come back", name)),
+                Err(why) => {
+                    w.toast(&why);
+                    w.end_session(info.session);
+                }
+            }
+        });
+    }
+
     /// A window opened mid-session: bring back the banner and camera card.
     pub(super) fn restore_sessions(self: &Rc<Self>) {
         let Some(c) = self.client() else { return };
@@ -143,7 +170,7 @@ impl Window {
     }
 
     /// Someone wants to see this screen.
-    pub(super) fn show_session_request(self: &Rc<Self>, request: Uuid, from: &DeviceInfo, kind: SessionKind) {
+    pub(super) fn show_session_request(self: &Rc<Self>, request: Uuid, from: &DeviceInfo, kind: SessionKind, from_away: bool) {
         let (heading, body) = match kind {
             // Never asked of a computer: the core answers that this one can't
             SessionKind::Sound => return,
@@ -171,6 +198,10 @@ impl Window {
                 t!("{name} Wants to See Your Screen", name = from.name),
                 t!("{name} will see everything on your screen until you stop sharing. You'll pick which screen next.", name = from.name),
             ),
+            SessionKind::Handover => (
+                t!("{name} Wants to Hand Over Its Keyboard and Mouse", name = from.name),
+                t!("When {name} switches them over, you can use its keyboard and mouse on this computer, until you stop.", name = from.name),
+            ),
             SessionKind::Terminal => (
                 t!("{name} Wants a Terminal", name = from.name),
                 t!("The right terminal code was typed on {name}. Its terminal runs commands as you until it's ended, here or on the phone. Linksy asks once a day.", name = from.name),
@@ -178,10 +209,11 @@ impl Window {
         };
         let dialog = adw::AlertDialog::new(Some(&heading), Some(&body));
         dialog.add_responses(&[("deny", t!("Don't Allow"))]);
-        if kind.may_always_allow() {
+        if kind.may_always_allow() && !from_away {
             dialog.add_responses(&[("always", t!("Always Allow"))]);
         }
-        dialog.add_responses(&[("allow", t!("Allow"))]);
+        let allow = if from_away { t!("Allow This Session") } else { t!("Allow") };
+        dialog.add_responses(&[("allow", allow)]);
         dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("deny"));
         dialog.set_close_response("deny");
@@ -192,7 +224,12 @@ impl Window {
                 return;
             }
             if response == "always" {
-                w.allow_screen(id, true);
+                // What was asked for, no more: seeing the screen never allows control
+                if kind.controls() {
+                    w.allow_control(id, true);
+                } else {
+                    w.allow_screen(id, true);
+                }
             }
             w.respond(request, response != "deny");
         });
@@ -227,6 +264,8 @@ impl Window {
             SessionKind::Input => t!("{name} is your touchpad and keyboard", name = peer.name),
             SessionKind::Screen => t!("{name} is watching your screen", name = peer.name),
             SessionKind::Terminal => t!("{name} has a terminal open here", name = peer.name),
+            SessionKind::Handover if sharing => t!("{name} can hand its keyboard and mouse over to you", name = peer.name),
+            SessionKind::Handover => t!("Your keyboard and mouse can go to {name}", name = peer.name),
             // The service plays it; it has no banner of its own
             SessionKind::Sound => return,
         };
@@ -234,7 +273,7 @@ impl Window {
         let label = match kind {
             SessionKind::Screen | SessionKind::Control => t!("Stop Sharing"),
             SessionKind::Camera | SessionKind::Microphone if sharing => t!("Stop Sharing"),
-            SessionKind::Camera | SessionKind::Microphone | SessionKind::Display | SessionKind::Input | SessionKind::Terminal | SessionKind::Sound => t!("Stop"),
+            SessionKind::Camera | SessionKind::Microphone | SessionKind::Display | SessionKind::Input | SessionKind::Terminal | SessionKind::Sound | SessionKind::Handover => t!("Stop"),
         };
         self.sharing_banner.set_button_label(Some(label));
         self.sharing_banner.set_title(&title);
@@ -619,7 +658,7 @@ impl Viewer {
             SessionKind::Display => true,
             SessionKind::Control => self.control.is_active(),
             // The viewer never runs these: a computer doesn't ask to be a touchpad.
-            SessionKind::Screen | SessionKind::Camera | SessionKind::Microphone | SessionKind::Input | SessionKind::Terminal | SessionKind::Sound => false,
+            SessionKind::Screen | SessionKind::Camera | SessionKind::Microphone | SessionKind::Input | SessionKind::Terminal | SessionKind::Sound | SessionKind::Handover => false,
         };
         on && self.input.borrow().is_some()
     }
@@ -728,7 +767,7 @@ impl Viewer {
         self.kind.set(kind);
         let (title, description) = match kind {
             // Viewers never start these: the service runs both.
-            SessionKind::Display | SessionKind::Camera | SessionKind::Microphone | SessionKind::Input | SessionKind::Terminal | SessionKind::Sound => (t!("Waiting for {name}…", name = self.name), String::new()),
+            SessionKind::Display | SessionKind::Camera | SessionKind::Microphone | SessionKind::Input | SessionKind::Terminal | SessionKind::Sound | SessionKind::Handover => (t!("Waiting for {name}…", name = self.name), String::new()),
             SessionKind::Control => (t!("Asking to control {name}…", name = self.name), t!("{name} needs to allow control and pick a screen.", name = self.name)),
             SessionKind::Screen => (t!("Asking {name}…", name = self.name), t!("{name} needs to allow sharing and pick a screen.", name = self.name)),
         };

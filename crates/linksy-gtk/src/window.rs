@@ -621,7 +621,10 @@ impl Window {
                 page::Action::LockWhenAway(on) => w.lock_when_away(id, on),
                 page::Action::AwayAll(on) => w.away_all(id, on),
                 page::Action::AutoAccept(on) => w.auto_accept(id, on),
-                page::Action::AllowScreen(on) => w.allow_screen(id, on),
+                page::Action::AllowScreen(on) => {
+                w.allow_screen(id, on);
+                w.allow_control(id, on);
+            }
                 page::Action::Locate => w.locate(id),
                 page::Action::Snap => w.snap(id),
                 page::Action::TypeOnPhone => w.type_on_phone(id),
@@ -631,6 +634,7 @@ impl Window {
                 page::Action::TurnOn(feature) => w.ask_turn_on(id, feature),
                 page::Action::ViewScreen => w.view_screen(id),
                 page::Action::Extend => w.extend_to(id),
+                page::Action::Handover => w.hand_over(id),
                 page::Action::Webcam => w.use_camera(id),
                 page::Action::Microphone => w.use_microphone(id),
                 page::Action::CameraPreview => {
@@ -955,7 +959,20 @@ impl Window {
         });
     }
 
-    /// Let a device see and control the screen without asking, or ask again.
+    /// Let a device control this computer (pointer, keyboard) without asking, or ask again.
+    fn allow_control(self: &Rc<Self>, id: Fingerprint, on: bool) {
+        let Some(c) = self.client() else { return };
+        let w = self.clone();
+        let call = self.bridge.call(&c, move |c| async move { c.set_allow_control(id.to_string(), on).await });
+        glib::spawn_future_local(async move {
+            if let Err(e) = call.await {
+                w.toast_error(&e, Some(id));
+            }
+            w.refresh_devices();
+        });
+    }
+
+    /// Let a device see the screen without asking, or ask again.
     fn allow_screen(self: &Rc<Self>, id: Fingerprint, on: bool) {
         let Some(c) = self.client() else { return };
         let w = self.clone();
@@ -1200,7 +1217,7 @@ impl Window {
                 self.state.borrow_mut().progress.remove(&transfer);
             }
             Event::SettingsChanged { .. } => self.refresh_status(),
-            Event::SessionRequest { request, from, kind } => self.show_session_request(request, &from, kind),
+            Event::SessionRequest { request, from, kind, from_away } => self.show_session_request(request, &from, kind, from_away),
             // Terminals show on the phone's page, with End; the service notifies.
             Event::SessionStarted { session, kind: SessionKind::Terminal, .. } => {
                 self.close_offer_dialog(&session);
@@ -1261,7 +1278,7 @@ impl Window {
             }
             Event::Heartbeat { .. } | Event::HeartbeatWatch { .. } | Event::ClipboardWatch { .. } | Event::ClipboardFile { .. } => {}
             // The service runs decks and asks phones for their history.
-            Event::DeckOpen { .. } | Event::DeckClose { .. } | Event::DeckRun { .. } | Event::DeckActions { .. } | Event::DeckState { .. } | Event::DeckLayout { .. } | Event::DeckLayoutRefused { .. } | Event::DeckThemeDraft { .. } => {}
+            Event::DeckOpen { .. } | Event::DeckClose { .. } | Event::DeckRun { .. } | Event::DeckActions { .. } | Event::DeckState { .. } | Event::DeckStats { .. } | Event::DeckLayout { .. } | Event::DeckLayoutRefused { .. } | Event::DeckThemeDraft { .. } => {}
             // The page shows what the phone asked for, so it asks again
             Event::DeckLayoutSave { from, .. } => self.deck_saved_by(&from.id),
             Event::InboxHistory { .. } | Event::InboxHistoryPage { .. } => {}

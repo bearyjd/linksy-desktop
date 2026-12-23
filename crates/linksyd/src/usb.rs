@@ -91,7 +91,7 @@ impl Choices {
 
     fn set(&mut self, key: String, yes: bool) {
         self.phones.insert(key, yes);
-        if let Err(e) = serde_json::to_vec_pretty(&self.phones).map_err(std::io::Error::other).and_then(|b| std::fs::write(&self.path, b)) {
+        if let Err(e) = serde_json::to_vec_pretty(&self.phones).map_err(std::io::Error::other).and_then(|b| linksy_core::identity::write_private(&self.path, &b)) {
             warn!("could not save {}: {e}", self.path.display());
         }
     }
@@ -190,6 +190,8 @@ impl Usb {
         let found = self.plugged.lock().unwrap().iter().find(|(_, (_, p))| p.key == key).map(|(id, (d, _))| (*id, d.clone()));
         let (id, d) = found.ok_or("that phone isn't plugged in anymore")?;
         self.unanswered.lock().unwrap().remove(key);
+        // The phone that is switched pairs over the cable if it isn't paired yet
+        self.node.allow_cable_pairing();
         self.switch(id, &d).await
     }
 
@@ -590,6 +592,18 @@ mod tests {
     use super::*;
     use linksy_core::{Config, Event};
 
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_choices_are_owner_only_even_over_a_looser_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usb-auto.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Choices::load(path.clone()).set("serial".into(), true);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
     #[test]
     fn the_phone_to_drive_is_never_a_guess_between_phones() {
         let one = [("k1", "SAMSUNG_Android")];
@@ -657,6 +671,7 @@ mod tests {
         answer_yes(&pc);
         answer_yes(&phone);
         let port = pc.local_addr().unwrap().port();
+        pc.open_pairing();
         phone.pair(SocketAddr::new(ip, port)).await.unwrap();
         let id = phone.info().id;
         let usb_of = |pc: &Node| pc.devices().into_iter().find(|d| d.device.id == id).map(|d| (d.connected, d.usb));
@@ -745,6 +760,7 @@ mod tests {
         answer_yes(&pc);
         answer_yes(&phone);
         let port = pc.local_addr().unwrap().port();
+        pc.open_pairing();
         phone.pair(SocketAddr::new(ip, port)).await.unwrap();
 
         let (pc_end, phone_end) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -791,6 +807,7 @@ mod tests {
         answer_yes(&pc);
         answer_yes(&phone);
         let port = pc.local_addr().unwrap().port();
+        pc.open_pairing();
         phone.pair(SocketAddr::new(ip, port)).await.unwrap();
 
         let (pc_end, phone_end) = std::os::unix::net::UnixStream::pair().unwrap();

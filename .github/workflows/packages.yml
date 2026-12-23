@@ -47,9 +47,12 @@ jobs:
     runs-on: ubuntu-latest
     container: docker.io/library/ubuntu:24.04
     steps:
-      - run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git gcc g++ make pkg-config lld \
+      # A stalled package mirror once hung this step for 30 minutes (2026-11-23): give apt
+      # timeouts and retries, and cap the step so a stall fails fast and can be re-run.
+      - timeout-minutes: 10
+        run: |
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends ca-certificates curl git gcc g++ make pkg-config lld \
             libgtk-4-dev libadwaita-1-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -58,13 +61,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-ubuntu-24.04
-      - run: cargo build --release --locked -p linksyd -p linksy -p linksy-app -p linksy-screen
+      - run: cargo build --release --locked -p linksyd -p linksy -p linksy-handover -p linksy-app -p linksy-screen
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-gtk
           path: |
             target/release/linksyd
             target/release/linksy
+            target/release/linksy-handover
             target/release/linksy-app
             target/release/linksy-screen
           retention-days: 3
@@ -76,9 +80,12 @@ jobs:
     runs-on: ubuntu-latest
     container: docker.io/library/debian:13
     steps:
-      - run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git gcc g++ make pkg-config lld \
+      # A stalled package mirror once hung this step for 30 minutes (2026-11-23): give apt
+      # timeouts and retries, and cap the step so a stall fails fast and can be re-run.
+      - timeout-minutes: 10
+        run: |
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends ca-certificates curl git gcc g++ make pkg-config lld \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev qt6-base-dev qt6-base-dev-tools qt6-declarative-dev
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

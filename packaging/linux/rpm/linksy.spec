@@ -124,8 +124,10 @@ fi
 /usr/bin/linksy
 /usr/bin/linksy-open
 /usr/bin/linksy-screen
+/usr/bin/linksy-handover
 /usr/libexec/linksy/linksy-camera-setup
 /usr/libexec/linksy/linksy-usb-setup
+/usr/libexec/linksy/linksy-handover-setup
 /usr/libexec/linksy/linksy-system-setup
 /usr/lib/firewalld/services/linksy.xml
 /usr/lib/udev/rules.d/70-linksy-usb.rules
